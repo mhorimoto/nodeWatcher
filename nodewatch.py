@@ -37,8 +37,8 @@ from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
-VERSION = "1.0.0"
-DEFAULT_CONF = "/etc/nodewatch/nodewatch.conf"
+VERSION = "1.1.0"
+DEFAULT_CONF = "/usr/local/etc/nodewatch/nodewatch.conf"
 log = logging.getLogger("nodewatch")
 
 UNKNOWN, UP, DOWN = "UNKNOWN", "UP", "DOWN"

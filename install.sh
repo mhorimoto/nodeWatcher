@@ -16,11 +16,11 @@ id nodewatch >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/
 echo "== ファイル配置"
 install -d -m 755 /opt/nodewatch
 install -m 755 nodewatch.py nodewatch-beacon.py /opt/nodewatch/
-install -d -m 750 -g nodewatch /etc/nodewatch
-if [ ! -f /etc/nodewatch/nodewatch.conf ]; then
-    install -m 640 -g nodewatch nodewatch.conf /etc/nodewatch/nodewatch.conf
+install -d -m 750 -g nodewatch /usr/local/etc/nodewatch
+if [ ! -f /usr/local/etc/nodewatch/nodewatch.conf ]; then
+    install -m 640 -g nodewatch nodewatch.conf /usr/local/etc/nodewatch/nodewatch.conf
 else
-    echo "   既存の /etc/nodewatch/nodewatch.conf は上書きしません"
+    echo "   既存の /usr/local/etc/nodewatch/nodewatch.conf は上書きしません"
 fi
 install -m 644 nodewatch.service /etc/systemd/system/nodewatch.service
 systemctl daemon-reload
@@ -34,7 +34,7 @@ fi
 cat <<EOF
 
 インストール完了。次の手順:
-  1) vi /etc/nodewatch/nodewatch.conf        監視対象とメール設定を編集
+  1) vi /usr/local/etc/nodewatch/nodewatch.conf        監視対象とメール設定を編集
   2) /opt/nodewatch/nodewatch.py --check-config
   3) /opt/nodewatch/nodewatch.py --test-mail  テストメール
   4) systemctl enable --now nodewatch
