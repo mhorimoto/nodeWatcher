@@ -1,0 +1,23 @@
+[Unit]
+Description=nodewatch - remote device ping / beacon monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nodewatch
+Group=nodewatch
+ExecStart=/usr/bin/python3 /opt/nodewatch/nodewatch.py -c /etc/nodewatch/nodewatch.conf
+Restart=always
+RestartSec=5
+RuntimeDirectory=nodewatch
+# fping/ping が ICMP を送るための権限だけを与える
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+# ファイル監視で /tmp や /home 配下のファイルも読めるよう PrivateTmp は使わない
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target
