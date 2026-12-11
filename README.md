@@ -15,6 +15,7 @@
 - 数秒の間に起きたイベントは 1 通のメールにまとめます。
   拠点ごと落ちてもメールが大量に届くことはありません。
 - メール末尾に「現在停止中の装置一覧」を付けます。
+- 対象ごとに通知先メールアドレスを設定できます (宛先グループも使えます)。
 - nodewatch 自身の起動・停止も通知します。
   サーバの再起動などに気付けます。
 - Python 3.9 の標準ライブラリだけで動きます。
@@ -26,7 +27,7 @@
 | ファイル | 内容 |
 |---|---|
 | `nodewatch.py` | 監視デーモン本体 |
-| `nodewatch.conf` | 設定ファイルのサンプル (`/etc/nodewatch/` に配置) |
+| `nodewatch.conf` | 設定ファイルのサンプル (`/usr/local/etc/nodewatch/` に配置) |
 | `nodewatch.service` | systemd ユニット |
 | `install.sh` | インストールスクリプト |
 | `nodewatch-beacon.py` | ビーコン送信側 (Linux 装置用・動作試験用) |
@@ -36,7 +37,7 @@
 ```bash
 tar xzf nodewatch.tar.gz && cd nodewatch
 sudo ./install.sh
-sudo vi /etc/nodewatch/nodewatch.conf            # 監視対象・メール設定
+sudo vi /usr/local/etc/nodewatch/nodewatch.conf  # 監視対象・メール設定
 sudo /opt/nodewatch/nodewatch.py --check-config  # 設定確認
 sudo /opt/nodewatch/nodewatch.py --test-mail     # テストメール
 sudo systemctl enable --now nodewatch
@@ -77,6 +78,45 @@ timeout = 10
 ping の停止検知にかかる時間は、
 おおよそ `check_interval × fail_threshold` です 
 (既定は 10 秒 × 3 = 約 30 秒)。
+
+## 対象ごとの通知先
+
+各対象に `mail_to` を書くと、その対象の通知はそこへ届きます。
+書かなかった対象の通知は `[mail] to` に届きます。
+`mail_to` は `[ping:*]` `[beacon:*]` `[file:*]` のどれにも書けます。
+
+```ini
+[mail]
+to        = admin@example.com     ; 既定の宛先 + 起動・停止などの情報通知
+always_to = boss@example.com      ; 全対象の通知を受け取る (任意)
+
+[mail_groups]                     ; 宛先グループ (任意)
+kyushu   = ku-it@example.com, yamada@example.com
+miyazaki = miyazaki-it@example.com
+
+[ping:ku-top]
+host = 10.10.0.20
+site = 九大拠点
+mail_to = kyushu, vendor@example.net   ; グループ名とアドレスを混在できる
+
+[beacon:miyazaki-plc01]
+id = miyazaki-plc01
+site = 宮崎拠点
+mail_to = miyazaki
+```
+
+- 複数の拠点で同時に停止が起きた場合、宛先ごとに「自分の担当分」だけをまとめた 1 通を送ります。
+  メール末尾の「現在停止中」一覧も担当分だけになります。
+- `always_to` の宛先には、全体をまとめた 1 通が届きます。
+- 起動・停止などの情報通知は `to` と `always_to` に届きます。
+- グループの中で別のグループ名を参照することもできます。
+- 未定義のグループ名を書くと起動時にエラーになります。
+  打ち間違いで通知が届かなくなるのを防ぐためです。
+- 宛先を確認するには次を使ってください。
+  - `--check-config`: 対象ごとの最終的な通知先を一覧表示します。
+  - `--test-mail`: 登場するすべての宛先へ、
+    そのアドレスに届く対象の一覧を付けたテストメールを送ります。
+- Webhook には、宛先に関係なく全通知を送ります。
 
 ## ファイル更新監視 (UECS cnd など)
 

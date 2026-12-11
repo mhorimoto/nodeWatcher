@@ -37,7 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEFAULT_CONF = "/usr/local/etc/nodewatch/nodewatch.conf"
 log = logging.getLogger("nodewatch")
 
@@ -94,6 +94,8 @@ class Target:
         self.last_ok = None
         self.last_notified = 0.0
         self.detail = ""
+        self.mail_to_spec = ""   # 設定値そのまま (アドレス / グループ名)
+        self.mail_to = []        # 解決済みアドレス (未指定なら [mail] to)
 
     @property
     def label(self):
@@ -104,7 +106,7 @@ class Target:
             "kind": self.kind, "name": self.name, "site": self.site,
             "desc": self.desc, "state": self.state,
             "state_since": self.state_since, "last_ok": self.last_ok,
-            "detail": self.detail,
+            "detail": self.detail, "mail_to": list(self.mail_to),
         }
 
 
@@ -219,7 +221,13 @@ class Config:
         self.smtp_user = m.get("username", "")
         self.smtp_pass = m.get("password", "")
         self.mail_from = m.get("from", "nodewatch@" + socket.getfqdn())
-        self.mail_to = split_list(m.get("to", ""))
+        self.mail_to = split_list(m.get("to", ""))                # 既定の宛先
+        self.mail_always_to = split_list(m.get("always_to", ""))  # 全通知を受け取る宛先
+        # 宛先グループ  [mail_groups]  名前 = アドレス, アドレス, 別グループ名 ...
+        self.mail_groups = {}
+        if cp.has_section("mail_groups"):
+            for k, v in cp["mail_groups"].items():
+                self.mail_groups[k] = split_list(v)
         self.subject_prefix = m.get("subject_prefix", "[nodewatch]")
 
         w = cp["webhook"] if cp.has_section("webhook") else {}
@@ -229,7 +237,8 @@ class Config:
         self.ping_targets = []
         self.beacon_targets = []
         self.file_targets = []
-        known = {"general", "beacon", "mail", "webhook"}
+        known = {"general", "beacon", "mail", "webhook", "mail_groups"}
+        targets_spec = {}
         seen_ids = {}
         for sec in cp.sections():
             if sec in known:
@@ -238,6 +247,7 @@ class Config:
             kind, _, name = sec.partition(":")
             name = name.strip()
             site, desc = s.get("site", ""), s.get("description", "")
+            targets_spec[sec] = s.get("mail_to", "").strip()
             if kind == "ping" and name:
                 host = s.get("host", "").strip()
                 if not host:
@@ -261,8 +271,36 @@ class Config:
             else:
                 log.warning("ignoring unknown section [%s]", sec)
 
-        if self.mail_enabled and not self.mail_to:
-            raise ValueError("[mail] enabled=yes but 'to' is empty")
+        # 対象ごとの宛先を解決
+        self.mail_to = self.resolve_addrs(self.mail_to, "[mail] to")
+        self.mail_always_to = self.resolve_addrs(self.mail_always_to, "[mail] always_to")
+        for t in self.ping_targets + self.beacon_targets + self.file_targets:
+            sec = "%s:%s" % (t.kind, t.name)
+            t.mail_to_spec = targets_spec.get(sec, "")
+            if t.mail_to_spec:
+                t.mail_to = self.resolve_addrs(split_list(t.mail_to_spec), "[%s] mail_to" % sec)
+            else:
+                t.mail_to = list(self.mail_to)
+            if self.mail_enabled and not (t.mail_to or self.mail_always_to):
+                raise ValueError("[%s] has no recipients (set [mail] to or mail_to)" % sec)
+        if self.mail_enabled and not (self.mail_to or self.mail_always_to):
+            log.warning("[mail] to / always_to are empty, so informational notices "
+                        "(start/stop etc.) will not be mailed")
+
+    def resolve_addrs(self, items, where, _depth=0):
+        """アドレスとグループ名の混在リストをアドレスのリストに展開 (重複除去、順序維持)"""
+        out = []
+        for it in items:
+            if "@" in it:
+                out.append(it)
+            elif it in self.mail_groups:
+                if _depth > 5:
+                    raise ValueError("%s: group '%s' is nested too deeply (circular?)" % (where, it))
+                out += self.resolve_addrs(self.mail_groups[it], where, _depth + 1)
+            else:
+                raise ValueError("%s: '%s' is neither a mail address nor a group in [mail_groups]"
+                                 % (where, it))
+        return list(dict.fromkeys(out))
 
 
 # --------------------------------------------------------------------------
@@ -377,7 +415,12 @@ class Notifier(threading.Thread):
                 return
 
     # ---- 本文生成 ----
-    def build(self, batch):
+    def recipients(self, ev):
+        """イベントの宛先 = 対象の宛先 (情報通知は [mail] to) + always_to"""
+        base = self.cfg.mail_to if ev["type"] == "INFO" else ev["target"]["mail_to"]
+        return list(dict.fromkeys(list(base) + self.cfg.mail_always_to))
+
+    def build(self, batch, cur=None):
         p = self.cfg.subject_prefix
         downs = [e for e in batch if e["type"] == "DOWN"]
         ups = [e for e in batch if e["type"] == "UP"]
@@ -413,7 +456,8 @@ class Notifier(threading.Thread):
                 lines.append("  " + self._event_line(e))
             lines.append("")
 
-        cur = self.snapshot_fn()
+        if cur is None:
+            cur = self.snapshot_fn()
         down_now = [t for t in cur if t["state"] == DOWN]
         lines.append("* Currently down: %d / %d targets" % (len(down_now), len(cur)))
         for t in down_now:
@@ -441,11 +485,24 @@ class Notifier(threading.Thread):
 
     # ---- 送信 ----
     def dispatch(self, batch):
-        subject, body = self.build(batch)
-        log.info("notification: %s", subject)
         if self.cfg.mail_enabled:
-            self._retry(lambda: self.send_mail(subject, body), "mail")
+            snap = self.snapshot_fn()
+            always = set(self.cfg.mail_always_to)
+            # 宛先ごとに「自分宛てのイベント」と「自分が担当する対象」を求め、
+            # 内容が同じになる宛先はまとめて1通で送る
+            groups = {}
+            for addr in dict.fromkeys(a for e in batch for a in self.recipients(e)):
+                evs = [e for e in batch if addr in self.recipients(e)]
+                mine = snap if addr in always else [t for t in snap if addr in t["mail_to"]]
+                key = (tuple(id(e) for e in evs), tuple((t["kind"], t["name"]) for t in mine))
+                groups.setdefault(key, (evs, mine, []))[2].append(addr)
+            for evs, mine, addrs in groups.values():
+                subject, body = self.build(evs, mine)
+                log.info("mail notification: %s -> %s", subject, ", ".join(addrs))
+                self._retry(lambda: self.send_mail(subject, body, addrs), "mail")
         if self.cfg.webhook_enabled and self.cfg.webhook_url:
+            subject, body = self.build(batch)
+            log.info("webhook notification: %s", subject)
             self._retry(lambda: self.send_webhook(subject, body), "webhook")
 
     def _retry(self, fn, what):
@@ -460,12 +517,12 @@ class Notifier(threading.Thread):
         log.error("giving up sending %s", what)
         return False
 
-    def send_mail(self, subject, body):
+    def send_mail(self, subject, body, to_addrs):
         c = self.cfg
         msg = EmailMessage()
         msg["Subject"] = subject
         msg["From"] = c.mail_from
-        msg["To"] = ", ".join(c.mail_to)
+        msg["To"] = ", ".join(to_addrs)
         msg["Date"] = formatdate(localtime=True)
         msg["Message-ID"] = make_msgid(domain=c.mail_from.split("@")[-1])
         msg.set_content(body, charset="utf-8")
@@ -826,7 +883,13 @@ def main():
             pr = t.probe()
             cur = ("last update %s (%d sec ago)" % (fmt_ts(pr[1]), now() - pr[1])) if pr else "!! file not found"
             print("  %-30s path=%s timeout=%ss  %s" % (t.label, t.path, t.timeout, cur))
-        print("Mail: %s  to=%s" % ("enabled" if cfg.mail_enabled else "disabled", ", ".join(cfg.mail_to)))
+        print("Mail: %s" % ("enabled" if cfg.mail_enabled else "disabled"))
+        print("  default recipients (to)  : %s" % (", ".join(cfg.mail_to) or "-"))
+        print("  all notices (always_to)  : %s" % (", ".join(cfg.mail_always_to) or "-"))
+        print("  recipients per target:")
+        for t in cfg.ping_targets + cfg.beacon_targets + cfg.file_targets:
+            rc = list(dict.fromkeys(t.mail_to + cfg.mail_always_to))
+            print("    %-30s %s%s" % (t.label, ", ".join(rc), "" if t.mail_to_spec else "  (default)"))
         print("Webhook: %s" % ("enabled" if cfg.webhook_enabled else "disabled"))
         return 0
 
@@ -834,8 +897,20 @@ def main():
         n = Notifier(cfg, lambda: [])
         ok = True
         if cfg.mail_enabled:
-            ok &= n._retry(lambda: n.send_mail(cfg.subject_prefix + " Test notification",
-                                               "This is a test notification from nodewatch.\n"), "mail")
+            # 登場する全アドレスへ、そのアドレスに届く対象の一覧を付けて1通ずつ送る
+            targets = cfg.ping_targets + cfg.beacon_targets + cfg.file_targets
+            addrs = list(dict.fromkeys(cfg.mail_to + cfg.mail_always_to +
+                                       [x for t in targets for x in t.mail_to]))
+            for addr in addrs:
+                mine = targets if addr in cfg.mail_always_to else [t for t in targets if addr in t.mail_to]
+                body = ("This is a test notification from nodewatch.\n\n"
+                        "This address (%s) will receive notifications for:\n" % addr)
+                body += "".join("  - %s (%s)\n" % (t.label, t.kind) for t in mine) or "  (none)\n"
+                if addr in cfg.mail_to or addr in cfg.mail_always_to:
+                    body += "  + informational notices (start/stop etc.)\n"
+                print("sending to %s (%d targets)" % (addr, len(mine)))
+                ok &= n._retry(lambda: n.send_mail(cfg.subject_prefix + " Test notification",
+                                                   body, [addr]), "mail")
         if cfg.webhook_enabled:
             ok &= n._retry(lambda: n.send_webhook("nodewatch test notification", "This is a test."), "webhook")
         print("Sent successfully" if ok else "Failed to send (check the log)")
