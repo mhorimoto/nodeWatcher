@@ -1,21 +1,20 @@
 # nodewatch — 遠隔拠点装置の停止通知 (AlmaLinux 9)
 
-遠隔拠点の装置が停止したことを検知して、管理者へメール
-(と任意で Slack 等の Webhook)で通知する常駐プログラムです。
+遠隔拠点の装置が停止したことを検知して、管理者へメールや Slack で通知する常駐プログラムです。
 監視方式は次の 3 つで、1 つのプロセスで同時に動きます。
 
 | 方式 | 対象 | 停止と判定する条件 |
 |---|---|---|
 | ping 監視 | グローバル / VPN で直接届く装置 | fping が **連続 N 回**無応答 (誤報防止) |
 | ビーコン監視 | 毎秒 I'm Alive を送ってくる装置 | 最後の受信から **timeout 秒**以上届かない |
-| ファイル監視 | 既存の受信プログラム (UECS cnd 受信など) が更新するファイル | ファイルの更新時刻 (mtime) が **timeout 秒**以上変わらない |
+| ファイル監視 | 既存の受信プログラム (UECS cnd 受信など) が更新するファイル | ファイルの mtime / ctime が **timeout 秒**以上変わらない |
 
 - 復旧したときは停止時間を付けて復旧通知を送ります。
   停止が続いている間は一定間隔で再通知します。
 - 数秒の間に起きたイベントは 1 通のメールにまとめます。
   拠点ごと落ちてもメールが大量に届くことはありません。
 - メール末尾に「現在停止中の装置一覧」を付けます。
-- 対象ごとに通知先メールアドレスを設定できます (宛先グループも使えます)。
+- 対象ごとに通知先 (メールアドレス・Slack チャンネル) を設定できます。宛先グループも使えます。
 - nodewatch 自身の起動・停止も通知します。
   サーバの再起動などに気付けます。
 - Python 3.9 の標準ライブラリだけで動きます。
@@ -116,7 +115,59 @@ mail_to = miyazaki
   - `--check-config`: 対象ごとの最終的な通知先を一覧表示します。
   - `--test-mail`: 登場するすべての宛先へ、
     そのアドレスに届く対象の一覧を付けたテストメールを送ります。
-- Webhook には、宛先に関係なく全通知を送ります。
+- `[webhook]` (旧来の全通知 Webhook) には、宛先に関係なく全通知を送ります。
+
+## Slack への通知
+
+Slack アプリの Incoming Webhook を使います。
+チャンネルごとに `[slack:名前]` セクションを作り、
+宛先として `slack:名前` を書くと、メールアドレスと同じように使えます。
+
+```ini
+[slack:ops]
+webhook_url = https://hooks.slack.com/services/XXX/YYY/ZZZ
+
+[slack:ku-alert]
+webhook_url = https://hooks.slack.com/services/AAA/BBB/CCC
+events = DOWN, UP        ; 送る種類を絞る (省略時は全部)
+
+[mail]
+to = admin@example.com, slack:ops          ; 既定の宛先に Slack を足す例
+
+[mail_groups]
+kyushu = ku-it@example.com, slack:ku-alert  ; グループにも混ぜられる
+
+[ping:ku-top]
+host = 10.10.0.20
+mail_to = kyushu
+```
+
+- `events` に書ける種類は次の 4 つです。
+  - `DOWN`: 停止
+  - `UP`: 復旧
+  - `REMIND`: 停止継続中の再通知
+  - `INFO`: 起動・停止などの情報通知
+  チャンネルが賑やかになりすぎる場合は、`events = DOWN, UP` のように継続通知を外してください。
+- 投稿にはアイコンが付きます。
+  停止は 🔴、継続中は 🟠、復旧は 🟢、情報は ℹ️ です。
+  本文はメールと同じ内容で、そのチャンネルの担当分だけが載ります。
+- メールを先に送り、その後で Slack に投稿します。
+  Slack に一時的につながらなくても、メールは遅れません。
+- `enabled = no` を書くと、そのチャンネルへの投稿を一時的に止められます。
+- `[mail] enabled = no` にすると、Slack だけで運用することもできます。
+- `mail_to` の代わりに `notify_to` と書いてもかまいません (意味は同じです)。
+- 宛先の確認には `--test-notify` (`--test-mail` と同じ) を使ってください。
+  メールと Slack の全宛先へ、届く対象の一覧と通知の種類を付けたテスト通知を送ります。
+- Webhook URL は知っている人なら誰でも投稿できるので、設定ファイルの権限 (640) はそのままにしてください。
+
+### Incoming Webhook URL の作り方
+
+1. https://api.slack.com/apps で「Create New App」→「From scratch」を選び、アプリを作ります。
+2. 「Incoming Webhooks」を On にします。
+3. 「Add New Webhook to Workspace」を押し、投稿先のチャンネルを選びます。
+4. 発行された URL を `webhook_url` に貼ります。
+
+チャンネルを増やすときは、3 を繰り返してください。
 
 ## ファイル更新監視 (UECS cnd など)
 
@@ -135,9 +186,11 @@ path = /mnt/ramdisk/uecs/house2/*.cnd   ; ワイルドカード可 (一致した
 timeout = 10
 ```
 
-- 更新時刻・inode・サイズのどれかが変われば「更新あり」とみなします。
-  同じ内容で上書きする方式でも、
-  一時ファイルを作って rename する方式でも検知できます。
+- mtime (内容の更新時刻)・ctime (inode の変更時刻)・inode・サイズのどれかが変われば「更新あり」とみなします。
+  同じ内容で上書きする方式でも、一時ファイルを作って rename する方式でも検知できます。
+- mtime はプログラムから自由に設定できます。
+  受信プログラムがパケット内の時刻などを mtime にセットしていると、mtime だけでは更新を見逃します。
+  ctime は書き込みのたびに OS が必ず更新し、プログラムからは設定できないので、両方を見ています (v1.3.1 から)。
 - 経過時間は監視サーバ内部の単調増加する時計で測ります。
   そのため NTP などで時刻が補正されても誤報は出ません。
 - 起動時にファイルが無い場合や、ファイルが古いまま更新されない場合は、
@@ -149,6 +202,28 @@ timeout = 10
   権限が足りない場合は「ファイルがありません」と判定されます。
   設定後に `sudo -u nodewatch /opt/nodewatch/nodewatch.py --check-config` 
   を実行して、最終更新時刻が表示されるか確認してください。
+
+### 誤報が出るときの調べ方 (`--watch-file`)
+
+監視対象のファイルが実際にどう更新されているかを観察できます。
+設定ファイルは不要です。
+
+```bash
+sudo -u nodewatch /opt/nodewatch/nodewatch.py --watch-file /mnt/ramdisk/uecs/cnd_192.168.10.21 --seconds 300
+```
+
+```
+NOW          GAP      MTIME        CTIME        INODE      SIZE     CHANGED
+23:06:48     1.0s     14:46:40.000 23:06:48.864 1237067    43       ctime
+...
+Summary: 300 changes, gap avg 1.0s / max 3.2s (95%: 1.1s)
+  Suggested timeout: at least 9 sec (about 2-3x the maximum gap)
+```
+
+- `GAP` は前回の変化からの間隔です。
+  時々長い空白がある場合は、`timeout` を最大の空白の 2〜3 倍にしてください。
+- `CHANGED` が `ctime` だけの行は、mtime が変わっていない更新です。
+  旧版 (v1.3.0 以前) ではこの更新を見逃して誤報になっていました。
 
 ## ビーコンの形式 (UDP、既定ポート 9999)
 

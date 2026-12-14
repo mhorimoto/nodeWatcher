@@ -8,9 +8,10 @@ nodewatch - 遠隔拠点の装置の停止を検知して管理者へ通知す�
   2) ビーコン監視 : 装置が送ってくる UDP ビーコン (I'm Alive) を受信し、
                    一定秒数途絶えたら「停止」と判定して通知
   3) ファイル監視 : 他のプログラム (UECS cnd 受信等) が更新するファイルの
-                   更新時刻 (mtime) が一定秒数変わらなければ「停止」と判定して通知
+                   mtime / ctime が一定秒数変わらなければ「停止」と判定して通知
 
 いずれも復旧時には復旧通知 (停止時間つき)、停止が続く間は再通知を行う。
+通知先はメールと Slack (Incoming Webhook)。対象ごとに宛先を指定できる。
 Python 3.9 以上 (AlmaLinux 9 標準の python3) の標準ライブラリのみで動作。
 """
 import argparse
@@ -37,11 +38,12 @@ from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
-VERSION = "1.2.0"
+VERSION = "1.3.1"
 DEFAULT_CONF = "/usr/local/etc/nodewatch/nodewatch.conf"
 log = logging.getLogger("nodewatch")
 
 UNKNOWN, UP, DOWN = "UNKNOWN", "UP", "DOWN"
+EVENT_TYPES = ("DOWN", "UP", "REMIND", "INFO")
 
 
 # --------------------------------------------------------------------------
@@ -152,13 +154,18 @@ class FileTarget(Target):
         super().__init__(name, site, desc)
         self.path = path              # glob パターン可 (一致した中で最新の mtime を見る)
         self.timeout = timeout
-        self.sig = None               # 前回の (mtime_ns, inode, size)
-        self.mtime = None             # 最終更新時刻 (表示用, 実時刻)
+        self.sig = None               # 前回の (mtime_ns, ctime_ns, inode, size)
+        self.mtime = None             # 最終変更時刻 = max(mtime, ctime) (表示用, 実時刻)
         self.last_change_mono = None  # 更新を確認した時刻 (monotonic)
         self.matched = None
 
     def probe(self):
-        """ファイルを stat して (signature, mtime, 一致ファイル名) を返す。無ければ None"""
+        """ファイルを stat して (signature, 最終変更時刻, 一致ファイル名) を返す。無ければ None
+
+        mtime はプログラムが自由に設定できる (パケットの時刻をセットする受信プログラムや
+        cp -p / rsync -t 等) ため、それだけでは更新を見逃すことがある。
+        ctime は書き込み・置き換えのたびに OS が必ず更新し、プログラムからは設定できない
+        ので、両方を見て「どちらかが変われば更新あり」と判定する。"""
         paths = glob.glob(self.path) if glob.has_magic(self.path) else [self.path]
         best = None
         for p in paths:
@@ -166,9 +173,11 @@ class FileTarget(Target):
                 st = os.stat(p)
             except OSError:
                 continue
-            if best is None or st.st_mtime_ns > best[0][0]:
-                best = ((st.st_mtime_ns, st.st_ino, st.st_size), st.st_mtime, p)
-        return best
+            changed = max(st.st_mtime_ns, st.st_ctime_ns)
+            if best is None or changed > best[3]:
+                best = ((st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size),
+                        changed / 1e9, p, changed)
+        return best[:3] if best else None
 
     def to_dict(self):
         d = super().to_dict()
@@ -223,11 +232,15 @@ class Config:
         self.mail_from = m.get("from", "nodewatch@" + socket.getfqdn())
         self.mail_to = split_list(m.get("to", ""))                # 既定の宛先
         self.mail_always_to = split_list(m.get("always_to", ""))  # 全通知を受け取る宛先
-        # 宛先グループ  [mail_groups]  名前 = アドレス, アドレス, 別グループ名 ...
+        # 宛先グループ  [mail_groups] (別名 [notify_groups])
+        #   名前 = アドレス, slack:チャンネル名, 別グループ名 ...
         self.mail_groups = {}
-        if cp.has_section("mail_groups"):
-            for k, v in cp["mail_groups"].items():
-                self.mail_groups[k] = split_list(v)
+        for gsec in ("mail_groups", "notify_groups"):
+            if cp.has_section(gsec):
+                for k, v in cp[gsec].items():
+                    self.mail_groups[k] = split_list(v)
+        # Slack 通知先  [slack:名前]  webhook_url = ..., events = DOWN, UP, REMIND, INFO
+        self.slack = {}
         self.subject_prefix = m.get("subject_prefix", "[nodewatch]")
 
         w = cp["webhook"] if cp.has_section("webhook") else {}
@@ -237,7 +250,7 @@ class Config:
         self.ping_targets = []
         self.beacon_targets = []
         self.file_targets = []
-        known = {"general", "beacon", "mail", "webhook", "mail_groups"}
+        known = {"general", "beacon", "mail", "webhook", "mail_groups", "notify_groups"}
         targets_spec = {}
         seen_ids = {}
         for sec in cp.sections():
@@ -247,8 +260,19 @@ class Config:
             kind, _, name = sec.partition(":")
             name = name.strip()
             site, desc = s.get("site", ""), s.get("description", "")
-            targets_spec[sec] = s.get("mail_to", "").strip()
-            if kind == "ping" and name:
+            targets_spec[sec] = s.get("notify_to", s.get("mail_to", "")).strip()
+            if kind == "slack" and name:
+                url = s.get("webhook_url", "").strip()
+                if not url:
+                    raise ValueError("[%s] webhook_url is missing" % sec)
+                evs = {e.upper() for e in split_list(s.get("events", "DOWN, UP, REMIND, INFO"))}
+                bad = evs - set(EVENT_TYPES)
+                if bad:
+                    raise ValueError("[%s] events: unknown event type %s (use %s)"
+                                     % (sec, ", ".join(sorted(bad)), ", ".join(EVENT_TYPES)))
+                self.slack[name] = {"url": url, "events": evs,
+                                    "enabled": cp.getboolean(sec, "enabled", fallback=True)}
+            elif kind == "ping" and name:
                 host = s.get("host", "").strip()
                 if not host:
                     raise ValueError("[%s] host is missing" % sec)
@@ -281,25 +305,42 @@ class Config:
                 t.mail_to = self.resolve_addrs(split_list(t.mail_to_spec), "[%s] mail_to" % sec)
             else:
                 t.mail_to = list(self.mail_to)
-            if self.mail_enabled and not (t.mail_to or self.mail_always_to):
+            rc = t.mail_to + self.mail_always_to
+            if self.mail_enabled and not rc:
                 raise ValueError("[%s] has no recipients (set [mail] to or mail_to)" % sec)
+            if rc and not any(self.dest_active(d) for d in rc) and not self.webhook_enabled:
+                log.warning("[%s]: none of its recipients is active (mail disabled?), "
+                            "notifications for it will not be sent" % sec)
         if self.mail_enabled and not (self.mail_to or self.mail_always_to):
             log.warning("[mail] to / always_to are empty, so informational notices "
                         "(start/stop etc.) will not be mailed")
 
+    @staticmethod
+    def is_slack(dest):
+        return dest.startswith("slack:")
+
+    def dest_active(self, dest):
+        if self.is_slack(dest):
+            return self.slack[dest[6:]]["enabled"]
+        return self.mail_enabled
+
     def resolve_addrs(self, items, where, _depth=0):
-        """アドレスとグループ名の混在リストをアドレスのリストに展開 (重複除去、順序維持)"""
+        """アドレス・slack:名前・グループ名の混在リストを宛先のリストに展開 (重複除去、順序維持)"""
         out = []
         for it in items:
-            if "@" in it:
+            if self.is_slack(it):
+                if it[6:] not in self.slack:
+                    raise ValueError("%s: '%s' is not defined (add a [%s] section)" % (where, it, it))
+                out.append(it)
+            elif "@" in it:
                 out.append(it)
             elif it in self.mail_groups:
                 if _depth > 5:
                     raise ValueError("%s: group '%s' is nested too deeply (circular?)" % (where, it))
                 out += self.resolve_addrs(self.mail_groups[it], where, _depth + 1)
             else:
-                raise ValueError("%s: '%s' is neither a mail address nor a group in [mail_groups]"
-                                 % (where, it))
+                raise ValueError("%s: '%s' is neither a mail address, slack:NAME "
+                                 "nor a group in [mail_groups]" % (where, it))
         return list(dict.fromkeys(out))
 
 
@@ -485,21 +526,36 @@ class Notifier(threading.Thread):
 
     # ---- 送信 ----
     def dispatch(self, batch):
-        if self.cfg.mail_enabled:
-            snap = self.snapshot_fn()
-            always = set(self.cfg.mail_always_to)
-            # 宛先ごとに「自分宛てのイベント」と「自分が担当する対象」を求め、
-            # 内容が同じになる宛先はまとめて1通で送る
-            groups = {}
-            for addr in dict.fromkeys(a for e in batch for a in self.recipients(e)):
-                evs = [e for e in batch if addr in self.recipients(e)]
-                mine = snap if addr in always else [t for t in snap if addr in t["mail_to"]]
-                key = (tuple(id(e) for e in evs), tuple((t["kind"], t["name"]) for t in mine))
-                groups.setdefault(key, (evs, mine, []))[2].append(addr)
-            for evs, mine, addrs in groups.values():
-                subject, body = self.build(evs, mine)
-                log.info("mail notification: %s -> %s", subject, ", ".join(addrs))
-                self._retry(lambda: self.send_mail(subject, body, addrs), "mail")
+        c = self.cfg
+        snap = self.snapshot_fn()
+        always = set(c.mail_always_to)
+        # 宛先ごとに「自分宛てのイベント」と「自分が担当する対象」を求める。
+        # メールは内容が同じになる宛先をまとめて1通、Slack はチャンネルごとに1投稿
+        mail_groups, slack_jobs = {}, []
+        for dest in dict.fromkeys(d for e in batch for d in self.recipients(e)):
+            if not c.dest_active(dest):
+                continue
+            evs = [e for e in batch if dest in self.recipients(e)]
+            if c.is_slack(dest):
+                evs = [e for e in evs if e["type"] in c.slack[dest[6:]]["events"]]
+                if not evs:
+                    continue
+            mine = snap if dest in always else [t for t in snap if dest in t["mail_to"]]
+            if c.is_slack(dest):
+                slack_jobs.append((dest, evs, mine))
+                continue
+            key = (tuple(id(e) for e in evs), tuple((t["kind"], t["name"]) for t in mine))
+            mail_groups.setdefault(key, (evs, mine, []))[2].append(dest)
+        # メールを先に送る (Slack 側の障害で再送待ちになってもメールが遅れないように)
+        for evs, mine, addrs in mail_groups.values():
+            subject, body = self.build(evs, mine)
+            log.info("mail notification: %s -> %s", subject, ", ".join(addrs))
+            self._retry(lambda: self.send_mail(subject, body, addrs), "mail")
+        for dest, evs, mine in slack_jobs:
+            subject, body = self.build(evs, mine)
+            log.info("slack notification: %s -> %s", subject, dest)
+            self._retry(lambda: self.send_slack(c.slack[dest[6:]]["url"], subject, body, evs),
+                        "slack (%s)" % dest)
         if self.cfg.webhook_enabled and self.cfg.webhook_url:
             subject, body = self.build(batch)
             log.info("webhook notification: %s", subject)
@@ -537,6 +593,24 @@ class Notifier(threading.Thread):
             if c.smtp_user:
                 s.login(c.smtp_user, c.smtp_pass)
             s.send_message(msg)
+
+    SLACK_ICON = (("DOWN", ":red_circle:"), ("REMIND", ":large_orange_circle:"),
+                  ("UP", ":large_green_circle:"), ("INFO", ":information_source:"))
+
+    def send_slack(self, url, subject, body, evs=()):
+        types = {e["type"] for e in evs}
+        icon = next((i for t, i in self.SLACK_ICON if t in types), ":information_source:")
+        if len(body) > 35000:  # Slack の text 上限 (約 40,000 文字) 対策
+            body = body[:35000] + "\n... (truncated)"
+        text = "%s *%s*\n```%s```" % (icon, subject, body.rstrip("\n"))
+        self._post_json(url, {"text": text})
+
+    @staticmethod
+    def _post_json(url, payload):
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            r.read()
 
     def send_webhook(self, subject, body):
         data = json.dumps({"text": "*%s*\n%s" % (subject, body)}).encode("utf-8")
@@ -846,12 +920,83 @@ def print_status(path):
     return 0
 
 
+def watch_file(path, seconds):
+    """ファイルの stat を 0.1 秒ごとに観察し、変化と更新間隔を表示する (timeout 決めの参考)"""
+    def snap():
+        try:
+            st = os.stat(path)
+        except OSError as e:
+            return None, str(e)
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size), None
+
+    def t(ns):
+        return time.strftime("%H:%M:%S", time.localtime(ns / 1e9)) + ".%03d" % (ns // 1000000 % 1000)
+
+    print("watching %s for %d sec (Ctrl-C to stop)" % (path, seconds))
+    print("%-12s %-8s %-12s %-12s %-10s %-8s %s" % ("NOW", "GAP", "MTIME", "CTIME", "INODE", "SIZE", "CHANGED"))
+    prev, _ = snap()
+    last_change = time.monotonic()
+    gaps, n_m, n_c, n_mtime_only_c = [], 0, 0, 0
+    end = time.monotonic() + seconds
+    try:
+        while time.monotonic() < end:
+            time.sleep(0.1)
+            cur, err = snap()
+            if cur == prev:
+                continue
+            mono = time.monotonic()
+            if cur is None:
+                print("%-12s %-8s %s" % (time.strftime("%H:%M:%S"), "", "!! " + err))
+            else:
+                what = []
+                if prev is None:
+                    what.append("appeared")
+                else:
+                    if cur[0] != prev[0]:
+                        what.append("mtime")
+                        n_m += 1
+                    if cur[1] != prev[1]:
+                        what.append("ctime")
+                        n_c += 1
+                        if cur[0] == prev[0]:
+                            n_mtime_only_c += 1
+                    if cur[2] != prev[2]:
+                        what.append("inode")
+                    if cur[3] != prev[3]:
+                        what.append("size")
+                gap = mono - last_change
+                gaps.append(gap)
+                last_change = mono
+                print("%-12s %-8s %-12s %-12s %-10d %-8d %s" % (
+                    time.strftime("%H:%M:%S"), "%.1fs" % gap, t(cur[0]), t(cur[1]),
+                    cur[2], cur[3], ",".join(what)))
+            prev = cur
+    except KeyboardInterrupt:
+        pass
+    print()
+    if len(gaps) < 2:
+        print("Summary: the file changed %d time(s). It is not being updated regularly." % len(gaps))
+        return 0
+    g = sorted(gaps[1:])  # 最初の1回は観察開始からの経過なので除く
+    print("Summary: %d changes, gap avg %.1fs / max %.1fs (95%%: %.1fs)" % (
+        len(gaps), sum(g) / len(g), g[-1], g[int(len(g) * 0.95) - 1 if len(g) > 1 else 0]))
+    if n_mtime_only_c:
+        print("  !! %d of %d changes updated ctime only (mtime unchanged)." % (n_mtime_only_c, n_c))
+        print("     Monitoring mtime alone would miss these updates (v1.3.1 and later also watch ctime).")
+    print("  Suggested timeout: at least %d sec (about 2-3x the maximum gap)" % max(3, int(g[-1] * 2.5 + 0.999)))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="Node monitoring by ping, beacon and file updates")
     ap.add_argument("-c", "--config", default=DEFAULT_CONF)
     ap.add_argument("--check-config", action="store_true", help="validate the configuration and list targets")
-    ap.add_argument("--test-mail", action="store_true", help="send a test notification")
+    ap.add_argument("--test-mail", "--test-notify", dest="test_mail", action="store_true",
+                    help="send a test notification to every recipient (mail and Slack)")
     ap.add_argument("--status", action="store_true", help="show current monitoring status")
+    ap.add_argument("--watch-file", metavar="PATH",
+                    help="diagnose: observe how a file is updated (mtime/ctime/inode/size and gaps)")
+    ap.add_argument("--seconds", type=int, default=60, help="duration for --watch-file (default 60)")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--version", action="version", version=VERSION)
     a = ap.parse_args()
@@ -859,6 +1004,9 @@ def main():
     fmt = "%(levelname)s %(threadName)s: %(message)s" if os.environ.get("JOURNAL_STREAM") \
         else "%(asctime)s %(levelname)s %(threadName)s: %(message)s"
     logging.basicConfig(level=logging.INFO, format=fmt)
+
+    if a.watch_file:  # 設定ファイル不要の診断
+        return watch_file(a.watch_file, a.seconds)
 
     try:
         cfg = Config(a.config)
@@ -890,27 +1038,40 @@ def main():
         for t in cfg.ping_targets + cfg.beacon_targets + cfg.file_targets:
             rc = list(dict.fromkeys(t.mail_to + cfg.mail_always_to))
             print("    %-30s %s%s" % (t.label, ", ".join(rc), "" if t.mail_to_spec else "  (default)"))
+        print("Slack: %d channels" % len(cfg.slack))
+        for name, ch in cfg.slack.items():
+            print("  slack:%-24s events=%s%s" % (name, ",".join(e for e in EVENT_TYPES if e in ch["events"]),
+                                                 "" if ch["enabled"] else "  (disabled)"))
         print("Webhook: %s" % ("enabled" if cfg.webhook_enabled else "disabled"))
         return 0
 
     if a.test_mail:
         n = Notifier(cfg, lambda: [])
         ok = True
-        if cfg.mail_enabled:
-            # 登場する全アドレスへ、そのアドレスに届く対象の一覧を付けて1通ずつ送る
-            targets = cfg.ping_targets + cfg.beacon_targets + cfg.file_targets
-            addrs = list(dict.fromkeys(cfg.mail_to + cfg.mail_always_to +
-                                       [x for t in targets for x in t.mail_to]))
-            for addr in addrs:
-                mine = targets if addr in cfg.mail_always_to else [t for t in targets if addr in t.mail_to]
-                body = ("This is a test notification from nodewatch.\n\n"
-                        "This address (%s) will receive notifications for:\n" % addr)
-                body += "".join("  - %s (%s)\n" % (t.label, t.kind) for t in mine) or "  (none)\n"
-                if addr in cfg.mail_to or addr in cfg.mail_always_to:
-                    body += "  + informational notices (start/stop etc.)\n"
-                print("sending to %s (%d targets)" % (addr, len(mine)))
-                ok &= n._retry(lambda: n.send_mail(cfg.subject_prefix + " Test notification",
-                                                   body, [addr]), "mail")
+        # 登場する全宛先 (メール・Slack) へ、そこに届く対象の一覧を付けて1通ずつ送る
+        targets = cfg.ping_targets + cfg.beacon_targets + cfg.file_targets
+        dests = list(dict.fromkeys(cfg.mail_to + cfg.mail_always_to +
+                                   [x for t in targets for x in t.mail_to] +
+                                   ["slack:" + k for k in cfg.slack]))
+        for dest in dests:
+            if not cfg.dest_active(dest):
+                print("skipping %s (disabled)" % dest)
+                continue
+            mine = targets if dest in cfg.mail_always_to else [t for t in targets if dest in t.mail_to]
+            body = ("This is a test notification from nodewatch.\n\n"
+                    "This destination (%s) will receive notifications for:\n" % dest)
+            body += "".join("  - %s (%s)\n" % (t.label, t.kind) for t in mine) or "  (none)\n"
+            if dest in cfg.mail_to or dest in cfg.mail_always_to:
+                body += "  + informational notices (start/stop etc.)\n"
+            if cfg.is_slack(dest):
+                ch = cfg.slack[dest[6:]]
+                body += "Event types: %s\n" % ", ".join(e for e in EVENT_TYPES if e in ch["events"])
+            subject = cfg.subject_prefix + " Test notification"
+            print("sending to %s (%d targets)" % (dest, len(mine)))
+            if cfg.is_slack(dest):
+                ok &= n._retry(lambda: n.send_slack(ch["url"], subject, body), "slack (%s)" % dest)
+            else:
+                ok &= n._retry(lambda: n.send_mail(subject, body, [dest]), "mail")
         if cfg.webhook_enabled:
             ok &= n._retry(lambda: n.send_webhook("nodewatch test notification", "This is a test."), "webhook")
         print("Sent successfully" if ok else "Failed to send (check the log)")
