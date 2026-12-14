@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 DEFAULT_CONF = "/usr/local/etc/nodewatch/nodewatch.conf"
 log = logging.getLogger("nodewatch")
 
@@ -932,9 +932,17 @@ def watch_file(path, seconds):
     def t(ns):
         return time.strftime("%H:%M:%S", time.localtime(ns / 1e9)) + ".%03d" % (ns // 1000000 % 1000)
 
-    print("watching %s for %d sec (Ctrl-C to stop)" % (path, seconds))
+    print("watching %s for %d sec (Ctrl-C to stop)" % (os.path.abspath(path), seconds))
     print("%-12s %-8s %-12s %-12s %-10s %-8s %s" % ("NOW", "GAP", "MTIME", "CTIME", "INODE", "SIZE", "CHANGED"))
-    prev, _ = snap()
+    prev, err = snap()
+    # 開始時点の状態を必ず表示する (読めない場合はその理由も)
+    if prev is None:
+        print("%-12s %-8s %s" % (time.strftime("%H:%M:%S"), "", "!! cannot stat: " + err))
+    else:
+        print("%-12s %-8s %-12s %-12s %-10d %-8d %s" % (
+            time.strftime("%H:%M:%S"), "-", t(prev[0]), t(prev[1]), prev[2], prev[3],
+            "(initial, last change %.0f sec ago)" % (time.time() - max(prev[0], prev[1]) / 1e9)))
+    first_err = err
     last_change = time.monotonic()
     gaps, n_m, n_c, n_mtime_only_c = [], 0, 0, 0
     end = time.monotonic() + seconds
@@ -974,6 +982,11 @@ def watch_file(path, seconds):
     except KeyboardInterrupt:
         pass
     print()
+    if prev is None and not gaps:
+        print("Summary: the file could not be read during the whole period (%s)." % first_err)
+        print("  Check the path and that this user can reach the directory, e.g.:")
+        print("    sudo -u nodewatch stat %s" % os.path.abspath(path))
+        return 1
     if len(gaps) < 2:
         print("Summary: the file changed %d time(s). It is not being updated regularly." % len(gaps))
         return 0
