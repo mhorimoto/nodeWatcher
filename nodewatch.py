@@ -12,6 +12,9 @@ nodewatch - 遠隔拠点の装置の停止を検知して管理者へ通知す�
 
 いずれも復旧時には復旧通知 (停止時間つき)、停止が続く間は再通知を行う。
 停止と判定しても notify_delay 秒以内に復旧したものは通知しない (誤報防止)。
+parent で親子関係を付けると、親の停止 (DOWN) と、親は生きているのに子だけが
+止まった故障 (FAULT) を区別して通知し、親が止まっている間の子は到達不能
+(UNREACH) として通知しない。
 通知先はメールと Slack (Incoming Webhook)。対象ごとに宛先を指定できる。
 Python 3.9 以上 (AlmaLinux 9 標準の python3) の標準ライブラリのみで動作。
 """
@@ -34,16 +37,17 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 DEFAULT_CONF = "/usr/local/etc/nodewatch/nodewatch.conf"
 log = logging.getLogger("nodewatch")
 
-UNKNOWN, UP, DOWN = "UNKNOWN", "UP", "DOWN"
+UNKNOWN, UP, DOWN, UNREACH = "UNKNOWN", "UP", "DOWN", "UNREACH"
 EVENT_TYPES = ("DOWN", "UP", "REMIND", "INFO")
 
 
@@ -70,6 +74,16 @@ def fmt_dur(sec):
     if m:
         return "%dm %ds" % (m, s)
     return "%ds" % s
+
+
+def text_width(s):
+    """表示幅 (全角・東アジアの広い文字は 2 と数える)"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
+
+
+def pad(s, width):
+    """表示幅で左寄せ (日本語を含む表の桁をそろえる)"""
+    return s + " " * max(0, width - text_width(s))
 
 
 def split_list(value):
@@ -109,6 +123,17 @@ class Target:
         self.notified = False        # 今回の停止を通知済みか
         self.max_gap = 0.0           # 観測された最大の空白 (実際の停止を除く, 秒)
         self.suppressed = 0          # すぐ戻ったため通知を見送った回数
+        self.parents = []            # 親の対象 (どれかが止まっていれば、この対象は到達不能)
+        self.children = []
+        self.up_mono = None          # UP になった時刻 (monotonic)。子の判定猶予に使う
+        self.fault = False           # 今回の停止が FAULT (親は生存) として通知されたか
+        self.role = "node"           # node: 生存確認 (止まれば DOWN) / data: 観測データ (親が生きていれば FAULT)
+
+    def window(self, cfg):
+        """この対象が停止と判定されるまでの時間 (親の復旧直後に子を待つ猶予)"""
+        if self.kind == "ping":
+            return cfg.check_interval * (self.threshold + 1)
+        return self.timeout
 
     @property
     def label(self):
@@ -123,6 +148,8 @@ class Target:
             "last_alive": self.last_alive, "down_from": self.down_from,
             "notify_delay": self.notify_delay, "pending": self.pending_event is not None,
             "max_gap": round(self.max_gap, 1), "suppressed": self.suppressed,
+            "parents": ["%s:%s" % (p.kind, p.name) for p in self.parents], "fault": self.fault,
+            "role": self.role,
         }
 
 
@@ -269,6 +296,8 @@ class Config:
         known = {"general", "beacon", "mail", "webhook", "mail_groups", "notify_groups"}
         targets_spec = {}
         targets_delay = {}
+        targets_parent = {}
+        targets_role = {}
         seen_ids = {}
         for sec in cp.sections():
             if sec in known:
@@ -279,6 +308,8 @@ class Config:
             site, desc = s.get("site", ""), s.get("description", "")
             targets_spec[sec] = s.get("notify_to", s.get("mail_to", "")).strip()
             targets_delay[sec] = s.get("notify_delay")
+            targets_parent[sec] = split_list(s.get("parent", ""))
+            targets_role[sec] = s.get("role", "").strip().lower()
             if kind == "slack" and name:
                 url = s.get("webhook_url", "").strip()
                 if not url:
@@ -331,6 +362,32 @@ class Config:
             if rc and not any(self.dest_active(d) for d in rc) and not self.webhook_enabled:
                 log.warning("[%s]: none of its recipients is active (mail disabled?), "
                             "notifications for it will not be sent" % sec)
+        # 親子関係
+        by_sec = {"%s:%s" % (t.kind, t.name): t
+                  for t in self.ping_targets + self.beacon_targets + self.file_targets}
+        for sec, t in by_sec.items():
+            for ps in targets_parent.get(sec, []):
+                if ps not in by_sec:
+                    raise ValueError("[%s] parent: '%s' is not defined (write it as kind:name, "
+                                     "e.g. file:HOUSE7-m302n04-cnd)" % (sec, ps))
+                if by_sec[ps] is t:
+                    raise ValueError("[%s] parent: a target cannot be its own parent" % sec)
+                t.parents.append(by_sec[ps])
+                by_sec[ps].children.append(t)
+        for sec, t in by_sec.items():  # role (既定: 親があって子のないファイル・ビーコンは data)
+            r = targets_role.get(sec, "")
+            if r and r not in ("node", "data"):
+                raise ValueError("[%s] role must be 'node' or 'data'" % sec)
+            t.role = r or ("data" if (t.kind != "ping" and t.parents and not t.children) else "node")
+        for sec, t in by_sec.items():  # 循環チェック
+            seen, stack = set(), list(t.parents)
+            while stack:
+                a = stack.pop()
+                if a is t:
+                    raise ValueError("[%s] parent: circular dependency" % sec)
+                if id(a) not in seen:
+                    seen.add(id(a))
+                    stack.extend(a.parents)
         if self.mail_enabled and not (self.mail_to or self.mail_always_to):
             log.warning("[mail] to / always_to are empty, so informational notices "
                         "(start/stop etc.) will not be mailed")
@@ -483,7 +540,8 @@ class Notifier(threading.Thread):
 
     def build(self, batch, cur=None):
         p = self.cfg.subject_prefix
-        downs = [e for e in batch if e["type"] == "DOWN"]
+        downs = [e for e in batch if e["type"] == "DOWN" and not e.get("fault")]
+        faults = [e for e in batch if e["type"] == "DOWN" and e.get("fault")]
         ups = [e for e in batch if e["type"] == "UP"]
         reminds = [e for e in batch if e["type"] == "REMIND"]
         infos = [e for e in batch if e["type"] == "INFO"]
@@ -491,6 +549,8 @@ class Notifier(threading.Thread):
         if len(batch) == 1:
             e = batch[0]
             word = {"DOWN": "[DOWN]", "UP": "[RECOVERED]", "REMIND": "[STILL DOWN]", "INFO": "[INFO]"}[e["type"]]
+            if e.get("fault"):
+                word = {"DOWN": "[FAULT]", "REMIND": "[STILL FAULT]"}.get(e["type"], word)
             if e["type"] == "INFO":
                 subject = "%s %s %s" % (p, word, e["title"])
             else:
@@ -499,6 +559,8 @@ class Notifier(threading.Thread):
             parts = []
             if downs:
                 parts.append("%d down" % len(downs))
+            if faults:
+                parts.append("%d fault" % len(faults))
             if reminds:
                 parts.append("%d still down" % len(reminds))
             if ups:
@@ -508,7 +570,9 @@ class Notifier(threading.Thread):
             subject = "%s %s" % (p, " / ".join(parts))
 
         lines = []
-        for title, evs in (("* Down detected", downs), ("* Still down", reminds),
+        for title, evs in (("* Down detected", downs),
+                           ("* Fault detected (its parent is alive)", faults),
+                           ("* Still down", reminds),
                            ("* Recovered", ups), ("* Information", infos)):
             if not evs:
                 continue
@@ -520,11 +584,16 @@ class Notifier(threading.Thread):
         if cur is None:
             cur = self.snapshot_fn()
         down_now = [t for t in cur if t["state"] == DOWN]
+        unreach = [t for t in cur if t["state"] == UNREACH]
         lines.append("* Currently down: %d / %d targets" % (len(down_now), len(cur)))
         for t in down_now:
-            lines.append("  - %s (%s) since %s, for %s" % (
-                t["label"], t["kind"], fmt_ts(t["state_since"]),
-                fmt_dur(now() - t["state_since"])))
+            lines.append("  - %s (%s)%s since %s, for %s" % (
+                t["label"], t["kind"], " FAULT" if t.get("fault") else "",
+                fmt_ts(t["state_since"]), fmt_dur(now() - t["state_since"])))
+        if unreach:
+            lines.append("* Unreachable because a parent is down: %d" % len(unreach))
+            for t in unreach:
+                lines.append("  - %s (%s)" % (t["label"], t["kind"]))
         lines += ["", "--", "nodewatch %s on %s" % (VERSION, socket.getfqdn())]
         return subject, "\n".join(lines) + "\n"
 
@@ -540,6 +609,8 @@ class Notifier(threading.Thread):
             s += " " + t["desc"]
         if e.get("detail"):
             s += "\n    " + e["detail"]
+        if e.get("affected"):
+            s += "\n    Affected (unreachable while this is down): " + ", ".join(e["affected"])
         if e.get("downtime") is not None:
             s += "\n    Downtime: %s (since last sign of life at %s)" % (
                 fmt_dur(e["downtime"]), fmt_ts(e.get("down_from")))
@@ -615,11 +686,11 @@ class Notifier(threading.Thread):
                 s.login(c.smtp_user, c.smtp_pass)
             s.send_message(msg)
 
-    SLACK_ICON = (("DOWN", ":red_circle:"), ("REMIND", ":large_orange_circle:"),
+    SLACK_ICON = (("DOWN", ":red_circle:"), ("FAULT", ":warning:"), ("REMIND", ":large_orange_circle:"),
                   ("UP", ":large_green_circle:"), ("INFO", ":information_source:"))
 
     def send_slack(self, url, subject, body, evs=()):
-        types = {e["type"] for e in evs}
+        types = {"FAULT" if (e["type"] == "DOWN" and e.get("fault")) else e["type"] for e in evs}
         icon = next((i for t, i in self.SLACK_ICON if t in types), ":information_source:")
         if len(body) > 35000:  # Slack の text 上限 (約 40,000 文字) 対策
             body = body[:35000] + "\n... (truncated)"
@@ -667,13 +738,47 @@ class Monitor:
         td = t.to_dict()
         td["label"] = t.label
         return {"type": typ, "ts": now(), "target": td, "detail": detail,
-                "downtime": downtime, "down_from": t.down_from}
+                "downtime": downtime, "down_from": t.down_from,
+                "fault": t.role == "data" and bool(t.parents) and typ in ("DOWN", "REMIND")}
+
+    def _descendants(self, t):
+        out, stack, seen = [], list(t.children), set()
+        while stack:
+            c = stack.pop(0)
+            if id(c) in seen:
+                continue
+            seen.add(id(c))
+            out.append(c)
+            stack.extend(c.children)
+        return out
+
+    def _blocking_parent(self, t, mono=None):
+        """親のうち、止まっている (または復旧直後で子をまだ判定できない) ものを返す"""
+        mono = time.monotonic() if mono is None else mono
+        for p in t.parents:
+            if p.state != UP or p.up_mono is None or mono - p.up_mono < t.window(self.cfg):
+                return p
+        return None
+
+    def _set_unreach(self, t, parent):
+        if t.state == UNREACH:
+            return
+        if t.state == DOWN and t.notified:
+            return  # 先に FAULT として通知済みなら、そのまま停止扱いを続ける
+        t.down_from = t.down_from or t.last_alive or getattr(t, "mtime", None) or t.created
+        t.state, t.state_since = UNREACH, t.down_from
+        t.detail = "unreachable: parent %s is %s" % (parent.label, parent.state)
+        t.pending_event = t.pending_until = None
+        t.notified = False
+        log.info("UNREACH %s (%s): parent %s is %s, not notified",
+                 t.label, t.kind, parent.label, parent.state)
 
     def _alive(self, t, wall=None, mono=None):
         """生存の証拠 (ping 応答・ビーコン受信・ファイル更新) を記録する。
-        直前までの空白を max_gap に反映する (通知済みの本当の停止は除く)"""
+        直前までの空白を max_gap に反映する (通知済みの本当の停止と、親の停止による空白は除く)"""
         mono = time.monotonic() if mono is None else mono
-        if t.last_alive_mono is not None and not (t.state == DOWN and t.notified):
+        if t.last_alive_mono is not None and not (t.state == DOWN and t.notified) \
+                and t.state != UNREACH:
             t.max_gap = max(t.max_gap, mono - t.last_alive_mono)
         t.last_alive_mono = mono
         t.last_alive = now() if wall is None else wall
@@ -681,7 +786,16 @@ class Monitor:
     def _set_down(self, t, detail):
         if t.state == DOWN:
             return
-        t.down_from = t.last_alive or getattr(t, "mtime", None) or t.created
+        if t.parents:
+            bp = self._blocking_parent(t)
+            if bp is not None:
+                self._set_unreach(t, bp)
+                return
+            if t.state == UNREACH:
+                detail += " (was unreachable, parent is now alive)"
+            detail += " -- parent %s is alive" % ", ".join(p.label for p in t.parents)
+        t.down_from = t.down_from if t.state == UNREACH and t.down_from else \
+            (t.last_alive or getattr(t, "mtime", None) or t.created)
         t.state, t.state_since, t.down_since = DOWN, t.down_from, now()
         t.detail = detail
         ev = self._event("DOWN", t, detail)
@@ -698,13 +812,21 @@ class Monitor:
     def _notify_down(self, t, ev):
         t.pending_event = t.pending_until = None
         t.notified = True
+        t.fault = bool(ev.get("fault"))
         t.last_notified = now()
+        desc = self._descendants(t)
+        if desc:
+            ev["affected"] = [c.label for c in desc]
         self.notifier.send(ev)
 
     def _check_pending(self, mono):
         """猶予が切れても停止したままの対象の DOWN を通知する"""
         for t in self.pings + self.beacons + self.files:
             if t.pending_event is not None and t.state == DOWN and mono >= t.pending_until:
+                bp = self._blocking_parent(t, mono) if t.parents else None
+                if bp is not None:  # 猶予中に親が止まった: 子は到達不能として扱う
+                    self._set_unreach(t, bp)
+                    continue
                 log.warning("DOWN confirmed %s (%s): still down after %s, notifying",
                             t.label, t.kind, fmt_dur(t.notify_delay))
                 self._notify_down(t, t.pending_event)
@@ -715,7 +837,10 @@ class Monitor:
             return
         prev = t.state
         t.state, t.state_since, t.detail = UP, now(), detail
-        if prev == DOWN:
+        t.up_mono = time.monotonic()
+        if prev == UNREACH:
+            log.info("UP %s (%s): was unreachable while its parent was down", t.label, t.kind)
+        elif prev == DOWN:
             dt = now() - t.down_from
             if t.notified:
                 log.warning("RECOVERED %s (%s) downtime %s", t.label, t.kind, fmt_dur(dt))
@@ -729,7 +854,7 @@ class Monitor:
         else:
             log.info("UP %s (%s)", t.label, t.kind)
         t.pending_event = t.pending_until = None
-        t.notified = False
+        t.notified = t.fault = False
         t.down_since = t.down_from = None
 
     def snapshot(self):
@@ -902,9 +1027,10 @@ class Monitor:
                     for t in self.pings + self.beacons + self.files:
                         if t.state == DOWN and t.notified and now() - t.last_notified >= ri:
                             t.last_notified = now()
-                            self.notifier.send(self._event(
-                                "REMIND", t, "down since %s (%s)" % (
-                                    fmt_ts(t.down_from), fmt_dur(now() - t.down_from))))
+                            ev = self._event("REMIND", t, "down since %s (%s)" % (
+                                fmt_ts(t.down_from), fmt_dur(now() - t.down_from)))
+                            ev["fault"] = t.fault
+                            self.notifier.send(ev)
             if now() - last_status >= 5:
                 last_status = now()
                 self.write_status()
@@ -979,18 +1105,23 @@ def print_status(path):
     print("Updated: %s (%d sec ago)  Started: %s" % (fmt_ts(st["updated"]), age, fmt_ts(st["started"])))
     if age > 30:
         print("!! Status file is stale. nodewatch may not be running")
-    print("%-8s %-6s %-32s %-20s %8s %8s %5s  %s" % (
-        "STATE", "KIND", "TARGET", "SINCE", "TIMEOUT", "MAXGAP", "SUPPR", "DETAIL"))
-    order = {DOWN: 0, UNKNOWN: 1, UP: 2}
-    for t in sorted(st["targets"], key=lambda x: (order.get(x["state"], 9), x["label"])):
-        state = t["state"] + ("?" if t.get("pending") else "")
+    targets = st["targets"]
+    w = max([text_width(t["label"]) for t in targets] + [6])
+    print("%-8s %-6s %s %-19s %7s %7s %5s  %s" % (
+        "STATE", "KIND", pad("TARGET", w), "SINCE", "TIMEOUT", "MAXGAP", "SUPPR", "DETAIL"))
+    order = {DOWN: 0, UNREACH: 1, UNKNOWN: 2, UP: 3}
+    for t in sorted(targets, key=lambda x: (order.get(x["state"], 9), x["label"])):
+        state = "FAULT" if (t["state"] == DOWN and t.get("fault")) else t["state"]
+        state += "?" if t.get("pending") else ""
         to = t.get("timeout")
-        print("%-8s %-6s %-32s %-20s %8s %8s %5s  %s" % (
-            state, t["kind"], t["label"], fmt_ts(t["state_since"]),
+        print("%-8s %-6s %s %-19s %7s %7s %5s  %s" % (
+            state, t["kind"], pad(t["label"], w), fmt_ts(t["state_since"]),
             ("%ds" % to) if to else "-",
             ("%.0fs" % t["max_gap"]) if t.get("max_gap") else "-",
             t.get("suppressed", 0) or "-", t.get("detail", "")))
     print()
+    print("FAULT = down although its parent is alive (e.g. cnd arrives but data does not)")
+    print("UNREACH = not judged because a parent is down (not notified)")
     print("DOWN? = down but within notify_delay (not notified yet)")
     print("MAXGAP = longest silence observed since start (real notified outages excluded)")
     print("SUPPR = times a short outage recovered within notify_delay and was not notified")
@@ -1109,27 +1240,32 @@ def main():
         return print_status(cfg.status_file)
 
     if a.check_config:
+        all_t = cfg.ping_targets + cfg.beacon_targets + cfg.file_targets
+        lw = max([text_width(t.label) for t in all_t] + [10]) + 2
+        par = lambda t: ("  parent=%s role=%s" % (
+            ",".join("%s:%s" % (p.kind, p.name) for p in t.parents), t.role)) if t.parents else ""
         print("Ping targets: %d" % len(cfg.ping_targets))
         for t in cfg.ping_targets:
-            print("  %-30s host=%s fail_threshold=%d notify_delay=%ss" % (
-                t.label, t.host, t.threshold, t.notify_delay))
+            print("  %s host=%s fail_threshold=%d notify_delay=%ss%s" % (
+                pad(t.label, lw), t.host, t.threshold, t.notify_delay, par(t)))
         print("Beacon targets: %d (udp %s:%d)" % (len(cfg.beacon_targets), cfg.beacon_listen, cfg.beacon_port))
         for t in cfg.beacon_targets:
-            print("  %-30s id=%s source=%s timeout=%ss notify_delay=%ss" % (
-                t.label, t.bid, ",".join(sorted(t.sources)) or "(any)", t.timeout, t.notify_delay))
+            print("  %s id=%s source=%s timeout=%ss notify_delay=%ss%s" % (
+                pad(t.label, lw), t.bid, ",".join(sorted(t.sources)) or "(any)", t.timeout,
+                t.notify_delay, par(t)))
         print("File targets: %d" % len(cfg.file_targets))
         for t in cfg.file_targets:
             pr = t.probe()
             cur = ("last update %s (%d sec ago)" % (fmt_ts(pr[1]), now() - pr[1])) if pr else "!! file not found"
-            print("  %-30s path=%s timeout=%ss notify_delay=%ss  %s" % (
-                t.label, t.path, t.timeout, t.notify_delay, cur))
+            print("  %s path=%s timeout=%ss notify_delay=%ss%s  %s" % (
+                pad(t.label, lw), t.path, t.timeout, t.notify_delay, par(t), cur))
         print("Mail: %s" % ("enabled" if cfg.mail_enabled else "disabled"))
         print("  default recipients (to)  : %s" % (", ".join(cfg.mail_to) or "-"))
         print("  all notices (always_to)  : %s" % (", ".join(cfg.mail_always_to) or "-"))
         print("  recipients per target:")
         for t in cfg.ping_targets + cfg.beacon_targets + cfg.file_targets:
             rc = list(dict.fromkeys(t.mail_to + cfg.mail_always_to))
-            print("    %-30s %s%s" % (t.label, ", ".join(rc), "" if t.mail_to_spec else "  (default)"))
+            print("    %s %s%s" % (pad(t.label, lw), ", ".join(rc), "" if t.mail_to_spec else "  (default)"))
         print("Slack: %d channels" % len(cfg.slack))
         for name, ch in cfg.slack.items():
             print("  slack:%-24s events=%s%s" % (name, ",".join(e for e in EVENT_TYPES if e in ch["events"]),
