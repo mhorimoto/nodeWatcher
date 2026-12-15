@@ -11,6 +11,7 @@ nodewatch - 遠隔拠点の装置の停止を検知して管理者へ通知す�
                    mtime / ctime が一定秒数変わらなければ「停止」と判定して通知
 
 いずれも復旧時には復旧通知 (停止時間つき)、停止が続く間は再通知を行う。
+停止と判定しても notify_delay 秒以内に復旧したものは通知しない (誤報防止)。
 通知先はメールと Slack (Incoming Webhook)。対象ごとに宛先を指定できる。
 Python 3.9 以上 (AlmaLinux 9 標準の python3) の標準ライブラリのみで動作。
 """
@@ -38,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 DEFAULT_CONF = "/usr/local/etc/nodewatch/nodewatch.conf"
 log = logging.getLogger("nodewatch")
 
@@ -98,6 +99,16 @@ class Target:
         self.detail = ""
         self.mail_to_spec = ""   # 設定値そのまま (アドレス / グループ名)
         self.mail_to = []        # 解決済みアドレス (未指定なら [mail] to)
+        self.created = now()
+        self.last_alive = None       # 最後に生存を確認した実時刻 (応答・受信・ファイル更新)
+        self.last_alive_mono = None
+        self.down_from = None        # 停止の起点 (= 停止判定時点の last_alive)
+        self.notify_delay = 0.0      # 停止判定から通知までの猶予 (秒)
+        self.pending_event = None    # 猶予中の DOWN 通知
+        self.pending_until = None    # 猶予の期限 (monotonic)
+        self.notified = False        # 今回の停止を通知済みか
+        self.max_gap = 0.0           # 観測された最大の空白 (実際の停止を除く, 秒)
+        self.suppressed = 0          # すぐ戻ったため通知を見送った回数
 
     @property
     def label(self):
@@ -109,6 +120,9 @@ class Target:
             "desc": self.desc, "state": self.state,
             "state_since": self.state_since, "last_ok": self.last_ok,
             "detail": self.detail, "mail_to": list(self.mail_to),
+            "last_alive": self.last_alive, "down_from": self.down_from,
+            "notify_delay": self.notify_delay, "pending": self.pending_event is not None,
+            "max_gap": round(self.max_gap, 1), "suppressed": self.suppressed,
         }
 
 
@@ -210,6 +224,8 @@ class Config:
         self.notify_lifecycle = cp.getboolean("general", "notify_lifecycle", fallback=True)
         self.batch_window = float(g.get("batch_window", 5))
         self.startup_grace = gi("startup_grace", 30)
+        # 停止と判定してから通知するまで待つ秒数。この間に復旧したら通知しない
+        self.notify_delay = float(g.get("notify_delay", 60))
         self.status_file = g.get("status_file", "/run/nodewatch/status.json")
 
         b = cp["beacon"] if cp.has_section("beacon") else {}
@@ -252,6 +268,7 @@ class Config:
         self.file_targets = []
         known = {"general", "beacon", "mail", "webhook", "mail_groups", "notify_groups"}
         targets_spec = {}
+        targets_delay = {}
         seen_ids = {}
         for sec in cp.sections():
             if sec in known:
@@ -261,6 +278,7 @@ class Config:
             name = name.strip()
             site, desc = s.get("site", ""), s.get("description", "")
             targets_spec[sec] = s.get("notify_to", s.get("mail_to", "")).strip()
+            targets_delay[sec] = s.get("notify_delay")
             if kind == "slack" and name:
                 url = s.get("webhook_url", "").strip()
                 if not url:
@@ -301,6 +319,8 @@ class Config:
         for t in self.ping_targets + self.beacon_targets + self.file_targets:
             sec = "%s:%s" % (t.kind, t.name)
             t.mail_to_spec = targets_spec.get(sec, "")
+            d = targets_delay.get(sec)
+            t.notify_delay = float(d) if d not in (None, "") else self.notify_delay
             if t.mail_to_spec:
                 t.mail_to = self.resolve_addrs(split_list(t.mail_to_spec), "[%s] mail_to" % sec)
             else:
@@ -521,7 +541,8 @@ class Notifier(threading.Thread):
         if e.get("detail"):
             s += "\n    " + e["detail"]
         if e.get("downtime") is not None:
-            s += "\n    Downtime: " + fmt_dur(e["downtime"])
+            s += "\n    Downtime: %s (since last sign of life at %s)" % (
+                fmt_dur(e["downtime"]), fmt_ts(e.get("down_from")))
         return s
 
     # ---- 送信 ----
@@ -645,15 +666,48 @@ class Monitor:
     def _event(self, typ, t, detail="", downtime=None):
         td = t.to_dict()
         td["label"] = t.label
-        return {"type": typ, "ts": now(), "target": td, "detail": detail, "downtime": downtime}
+        return {"type": typ, "ts": now(), "target": td, "detail": detail,
+                "downtime": downtime, "down_from": t.down_from}
+
+    def _alive(self, t, wall=None, mono=None):
+        """生存の証拠 (ping 応答・ビーコン受信・ファイル更新) を記録する。
+        直前までの空白を max_gap に反映する (通知済みの本当の停止は除く)"""
+        mono = time.monotonic() if mono is None else mono
+        if t.last_alive_mono is not None and not (t.state == DOWN and t.notified):
+            t.max_gap = max(t.max_gap, mono - t.last_alive_mono)
+        t.last_alive_mono = mono
+        t.last_alive = now() if wall is None else wall
 
     def _set_down(self, t, detail):
         if t.state == DOWN:
             return
-        t.state, t.state_since, t.down_since = DOWN, now(), now()
-        t.detail, t.last_notified = detail, now()
-        log.warning("DOWN %s (%s): %s", t.label, t.kind, detail)
-        self.notifier.send(self._event("DOWN", t, detail))
+        t.down_from = t.last_alive or getattr(t, "mtime", None) or t.created
+        t.state, t.state_since, t.down_since = DOWN, t.down_from, now()
+        t.detail = detail
+        ev = self._event("DOWN", t, detail)
+        if t.notify_delay > 0:
+            t.pending_event = ev
+            t.pending_until = time.monotonic() + t.notify_delay
+            t.notified = False
+            log.warning("DOWN %s (%s): %s (will notify if not recovered within %s)",
+                        t.label, t.kind, detail, fmt_dur(t.notify_delay))
+        else:
+            log.warning("DOWN %s (%s): %s", t.label, t.kind, detail)
+            self._notify_down(t, ev)
+
+    def _notify_down(self, t, ev):
+        t.pending_event = t.pending_until = None
+        t.notified = True
+        t.last_notified = now()
+        self.notifier.send(ev)
+
+    def _check_pending(self, mono):
+        """猶予が切れても停止したままの対象の DOWN を通知する"""
+        for t in self.pings + self.beacons + self.files:
+            if t.pending_event is not None and t.state == DOWN and mono >= t.pending_until:
+                log.warning("DOWN confirmed %s (%s): still down after %s, notifying",
+                            t.label, t.kind, fmt_dur(t.notify_delay))
+                self._notify_down(t, t.pending_event)
 
     def _set_up(self, t, detail=""):
         t.last_ok = now()
@@ -662,13 +716,21 @@ class Monitor:
         prev = t.state
         t.state, t.state_since, t.detail = UP, now(), detail
         if prev == DOWN:
-            dt = now() - t.down_since
-            log.warning("RECOVERED %s (%s) downtime %s", t.label, t.kind, fmt_dur(dt))
-            if self.cfg.notify_recovery:
-                self.notifier.send(self._event("UP", t, detail, downtime=dt))
+            dt = now() - t.down_from
+            if t.notified:
+                log.warning("RECOVERED %s (%s) downtime %s", t.label, t.kind, fmt_dur(dt))
+                if self.cfg.notify_recovery:
+                    self.notifier.send(self._event("UP", t, detail, downtime=dt))
+            else:
+                t.suppressed += 1
+                log.warning("SUPPRESSED %s (%s): recovered within notify_delay, no notification "
+                            "(silent for %s since %s; suppressed %d times so far)",
+                            t.label, t.kind, fmt_dur(dt), fmt_ts(t.down_from), t.suppressed)
         else:
             log.info("UP %s (%s)", t.label, t.kind)
-        t.down_since = None
+        t.pending_event = t.pending_until = None
+        t.notified = False
+        t.down_since = t.down_from = None
 
     def snapshot(self):
         with self.lock:
@@ -691,6 +753,7 @@ class Monitor:
                         alive, rtt = res.get(t.host, (False, None))
                         if alive:
                             t.fails, t.rtt = 0, rtt
+                            self._alive(t)
                             self._set_up(t, "ping reply received")
                         else:
                             t.fails += 1
@@ -771,6 +834,7 @@ class Monitor:
             t.last_seen_mono = time.monotonic()
             t.last_src = src
             t.count += 1
+            self._alive(t, mono=t.last_seen_mono)
             self._set_up(t, "beacon received (from %s)" % src)
 
     def _warn_unknown(self, src, bid, why):
@@ -791,11 +855,13 @@ class Monitor:
                     sig, mtime, matched = pr
                     if t.sig is None:
                         # 初回: 最終更新が timeout 以内なら生きているとみなす
-                        age = now() - mtime
+                        age = max(0.0, now() - mtime)
                         if age <= t.timeout:
-                            t.last_change_mono = mono - max(0.0, age)
+                            t.last_change_mono = mono - age
+                            t.last_alive, t.last_alive_mono = now() - age, mono - age
                     elif sig != t.sig:
                         t.last_change_mono = mono
+                        self._alive(t, mono=mono)
                     t.sig, t.mtime, t.matched = sig, mtime, matched
                 last = t.last_change_mono
                 if last is not None and mono - last <= t.timeout:
@@ -829,15 +895,16 @@ class Monitor:
                             self._set_down(t, "no beacon received since startup")
                     elif mono - last > t.timeout:
                         self._set_down(t, "beacon lost (last received %s, nothing for more than %s)"
-                                       % (fmt_ts(t.last_ok), fmt_dur(t.timeout)))
+                                       % (fmt_ts(t.last_alive), fmt_dur(t.timeout)))
+                self._check_pending(mono)
                 ri = self.cfg.reminder_interval
                 if ri > 0:
                     for t in self.pings + self.beacons + self.files:
-                        if t.state == DOWN and now() - t.last_notified >= ri:
+                        if t.state == DOWN and t.notified and now() - t.last_notified >= ri:
                             t.last_notified = now()
                             self.notifier.send(self._event(
                                 "REMIND", t, "down since %s (%s)" % (
-                                    fmt_ts(t.down_since), fmt_dur(now() - t.down_since))))
+                                    fmt_ts(t.down_from), fmt_dur(now() - t.down_from))))
             if now() - last_status >= 5:
                 last_status = now()
                 self.write_status()
@@ -912,11 +979,21 @@ def print_status(path):
     print("Updated: %s (%d sec ago)  Started: %s" % (fmt_ts(st["updated"]), age, fmt_ts(st["started"])))
     if age > 30:
         print("!! Status file is stale. nodewatch may not be running")
-    print("%-7s %-6s %-32s %-22s %s" % ("STATE", "KIND", "TARGET", "SINCE", "DETAIL"))
+    print("%-8s %-6s %-32s %-20s %8s %8s %5s  %s" % (
+        "STATE", "KIND", "TARGET", "SINCE", "TIMEOUT", "MAXGAP", "SUPPR", "DETAIL"))
     order = {DOWN: 0, UNKNOWN: 1, UP: 2}
     for t in sorted(st["targets"], key=lambda x: (order.get(x["state"], 9), x["label"])):
-        print("%-7s %-6s %-32s %-22s %s" % (t["state"], t["kind"], t["label"],
-                                            fmt_ts(t["state_since"]), t.get("detail", "")))
+        state = t["state"] + ("?" if t.get("pending") else "")
+        to = t.get("timeout")
+        print("%-8s %-6s %-32s %-20s %8s %8s %5s  %s" % (
+            state, t["kind"], t["label"], fmt_ts(t["state_since"]),
+            ("%ds" % to) if to else "-",
+            ("%.0fs" % t["max_gap"]) if t.get("max_gap") else "-",
+            t.get("suppressed", 0) or "-", t.get("detail", "")))
+    print()
+    print("DOWN? = down but within notify_delay (not notified yet)")
+    print("MAXGAP = longest silence observed since start (real notified outages excluded)")
+    print("SUPPR = times a short outage recovered within notify_delay and was not notified")
     return 0
 
 
@@ -1034,16 +1111,18 @@ def main():
     if a.check_config:
         print("Ping targets: %d" % len(cfg.ping_targets))
         for t in cfg.ping_targets:
-            print("  %-30s host=%s fail_threshold=%d" % (t.label, t.host, t.threshold))
+            print("  %-30s host=%s fail_threshold=%d notify_delay=%ss" % (
+                t.label, t.host, t.threshold, t.notify_delay))
         print("Beacon targets: %d (udp %s:%d)" % (len(cfg.beacon_targets), cfg.beacon_listen, cfg.beacon_port))
         for t in cfg.beacon_targets:
-            print("  %-30s id=%s source=%s timeout=%ss" % (
-                t.label, t.bid, ",".join(sorted(t.sources)) or "(any)", t.timeout))
+            print("  %-30s id=%s source=%s timeout=%ss notify_delay=%ss" % (
+                t.label, t.bid, ",".join(sorted(t.sources)) or "(any)", t.timeout, t.notify_delay))
         print("File targets: %d" % len(cfg.file_targets))
         for t in cfg.file_targets:
             pr = t.probe()
             cur = ("last update %s (%d sec ago)" % (fmt_ts(pr[1]), now() - pr[1])) if pr else "!! file not found"
-            print("  %-30s path=%s timeout=%ss  %s" % (t.label, t.path, t.timeout, cur))
+            print("  %-30s path=%s timeout=%ss notify_delay=%ss  %s" % (
+                t.label, t.path, t.timeout, t.notify_delay, cur))
         print("Mail: %s" % ("enabled" if cfg.mail_enabled else "disabled"))
         print("  default recipients (to)  : %s" % (", ".join(cfg.mail_to) or "-"))
         print("  all notices (always_to)  : %s" % (", ".join(cfg.mail_always_to) or "-"))
