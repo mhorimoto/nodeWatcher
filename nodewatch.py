@@ -15,6 +15,8 @@ nodewatch - 遠隔拠点の装置の停止を検知して管理者へ通知す�
 parent で親子関係を付けると、親の停止 (DOWN) と、親は生きているのに子だけが
 止まった故障 (FAULT) を区別して通知し、親が止まっている間の子は到達不能
 (UNREACH) として通知しない。
+途絶 (timeout の一定割合を超えた空白) と通知をイベントログに記録し、--report で
+対象別・時間帯別・同時多発の分析ができる。
 通知先はメールと Slack (Incoming Webhook)。対象ごとに宛先を指定できる。
 Python 3.9 以上 (AlmaLinux 9 標準の python3) の標準ライブラリのみで動作。
 """
@@ -23,6 +25,7 @@ import configparser
 import glob
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
@@ -39,11 +42,12 @@ import threading
 import time
 import unicodedata
 import urllib.request
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 DEFAULT_CONF = "/usr/local/etc/nodewatch/nodewatch.conf"
 log = logging.getLogger("nodewatch")
 
@@ -254,6 +258,10 @@ class Config:
         # 停止と判定してから通知するまで待つ秒数。この間に復旧したら通知しない
         self.notify_delay = float(g.get("notify_delay", 60))
         self.status_file = g.get("status_file", "/run/nodewatch/status.json")
+        # イベントログ (--report で分析)。空にすると記録しない
+        self.event_log = g.get("event_log", "/var/lib/nodewatch/events.jsonl")
+        # 判定時間 (timeout 等) のこの割合を超えた空白を「途絶」として記録する
+        self.gap_log_ratio = float(g.get("gap_log_ratio", 0.5))
 
         b = cp["beacon"] if cp.has_section("beacon") else {}
         self.beacon_enabled = cp.getboolean("beacon", "enabled", fallback=True)
@@ -773,15 +781,46 @@ class Monitor:
         log.info("UNREACH %s (%s): parent %s is %s, not notified",
                  t.label, t.kind, parent.label, parent.state)
 
+    def _log_event(self, t, event, **kw):
+        """イベントログに 1 行 (JSON) 追記する。失敗しても監視は止めない"""
+        path = self.cfg.event_log
+        if not path:
+            return
+        ts = kw.pop("ts", None) or now()
+        rec = {"ts": round(ts, 1), "time": fmt_ts(ts), "event": event,
+               "target": "%s:%s" % (t.kind, t.name), "label": t.label, "kind": t.kind,
+               "site": t.site, "window": t.window(self.cfg)}
+        rec.update(kw)
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError as e:
+            if not getattr(self, "_event_log_warned", False):
+                self._event_log_warned = True
+                log.warning("cannot write event log %s: %s (add StateDirectory=nodewatch to the "
+                            "systemd unit, or set event_log to a writable path)", path, e)
+
     def _alive(self, t, wall=None, mono=None):
         """生存の証拠 (ping 応答・ビーコン受信・ファイル更新) を記録する。
-        直前までの空白を max_gap に反映する (通知済みの本当の停止と、親の停止による空白は除く)"""
+        直前までの空白を max_gap に反映する (通知済みの本当の停止と、親の停止による空白は除く)。
+        空白が判定時間の gap_log_ratio を超えていれば、その結果と一緒にイベントログへ記録する"""
         mono = time.monotonic() if mono is None else mono
-        if t.last_alive_mono is not None and not (t.state == DOWN and t.notified) \
-                and t.state != UNREACH:
-            t.max_gap = max(t.max_gap, mono - t.last_alive_mono)
+        wall = now() if wall is None else wall
+        if t.last_alive_mono is not None:
+            gap = mono - t.last_alive_mono
+            if not (t.state == DOWN and t.notified) and t.state != UNREACH:
+                t.max_gap = max(t.max_gap, gap)
+            if gap >= self.cfg.gap_log_ratio * t.window(self.cfg):
+                if t.state == UNREACH:
+                    outcome = "unreach"
+                elif t.state == DOWN:
+                    outcome = "notified" if t.notified else "suppressed"
+                else:
+                    outcome = "ok"
+                self._log_event(t, "GAP", ts=wall, since=round(wall - gap, 1), gap=round(gap, 1),
+                                outcome=outcome, fault=bool(t.fault))
         t.last_alive_mono = mono
-        t.last_alive = now() if wall is None else wall
+        t.last_alive = wall
 
     def _set_down(self, t, detail):
         if t.state == DOWN:
@@ -817,6 +856,7 @@ class Monitor:
         desc = self._descendants(t)
         if desc:
             ev["affected"] = [c.label for c in desc]
+        self._log_event(t, "DOWN", since=t.down_from, fault=t.fault)
         self.notifier.send(ev)
 
     def _check_pending(self, mono):
@@ -1094,6 +1134,260 @@ class Monitor:
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# レポート (--report): イベントログ / journal から途絶と通知を集計する
+# --------------------------------------------------------------------------
+def parse_dur(text):
+    """fmt_dur の逆変換 ("1h 2m 3s" -> 3723)"""
+    total = 0
+    for n, u in re.findall(r"(\d+)\s*(d|h|m|s)", text):
+        total += int(n) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[u]
+    return total
+
+
+def load_events_file(path, since_ts):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("ts", 0) >= since_ts:
+                    out.append(r)
+    except OSError as e:
+        print("cannot read event log %s: %s" % (path, e))
+        return None
+    return out
+
+
+J_SUPP = re.compile(r"SUPPRESSED (.+?) \((ping|file|beacon)\): .*?silent for ([^;]+?) since ")
+J_RECV = re.compile(r"RECOVERED (.+?) \((ping|file|beacon)\) downtime (.+?)\s*$")
+J_DOWN = re.compile(r"DOWN confirmed (.+?) \((ping|file|beacon)\)")
+
+
+def load_events_journal(days):
+    """v1.4.0 以降が journal に残したログ (SUPPRESSED / RECOVERED / DOWN confirmed) を読む。
+    「問題なし」の途絶は journal に無いので、見送り (suppressed) と通知 (notified) だけになる"""
+    cmd = ["journalctl", "-u", "nodewatch", "-o", "short-unix", "--no-pager",
+           "--since", "%d days ago" % days]
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("cannot run journalctl: %s" % e)
+        return None
+    if p.returncode != 0 and not p.stdout:
+        print("journalctl failed: %s (run as root?)" % p.stderr.strip())
+        return None
+    out = []
+    for line in p.stdout.splitlines():
+        head, _, msg = line.partition(" ")
+        try:
+            ts = float(head)
+        except ValueError:
+            continue
+        for rx, ev, outcome in ((J_SUPP, "GAP", "suppressed"), (J_RECV, "GAP", "notified"),
+                                (J_DOWN, "DOWN", None)):
+            m = rx.search(msg)
+            if not m:
+                continue
+            rec = {"ts": ts, "time": fmt_ts(ts), "event": ev, "label": m.group(1), "kind": m.group(2)}
+            if ev == "GAP":
+                gap = parse_dur(m.group(3))
+                rec.update(gap=gap, since=ts - gap, outcome=outcome)
+            else:
+                rec["since"] = ts
+            out.append(rec)
+            break
+    return out
+
+
+def nice_ceil(sec):
+    step = 30 if sec < 300 else 60 if sec < 1800 else 300
+    return int(-(-sec // step) * step)
+
+
+def analyze(events, cfg):
+    gaps = [e for e in events if e.get("event") == "GAP"]
+    windows = {t.label: t.window(cfg)
+               for t in cfg.ping_targets + cfg.beacon_targets + cfg.file_targets}
+    per = defaultdict(lambda: {"ok": 0, "suppressed": 0, "notified": 0, "unreach": 0,
+                               "max_ok": 0.0, "max_notified": 0.0, "kind": "", "hours": [0] * 24})
+    hours = [[0, 0, 0] for _ in range(24)]  # ok, suppressed, notified
+    daily = defaultdict(lambda: [0, 0, 0])
+    for e in gaps:
+        d = per[e["label"]]
+        d["kind"] = e.get("kind", "")
+        o = e.get("outcome", "ok")
+        d[o] = d.get(o, 0) + 1
+        if o in ("ok", "suppressed"):
+            d["max_ok"] = max(d["max_ok"], e.get("gap", 0))
+        elif o == "notified":
+            d["max_notified"] = max(d["max_notified"], e.get("gap", 0))
+        if o == "unreach":
+            continue
+        lt = time.localtime(e.get("since", e["ts"]))
+        d["hours"][lt.tm_hour] += 1
+        idx = {"ok": 0, "suppressed": 1, "notified": 2}[o]
+        hours[lt.tm_hour][idx] += 1
+        daily[time.strftime("%Y-%m-%d", lt)][idx] += 1
+    rows = []
+    for label, d in per.items():
+        win = windows.get(label)
+        sug = None
+        if win and d["max_ok"] * 1.5 > win:
+            sug = nice_ceil(d["max_ok"] * 1.5)
+        rows.append(dict(d, label=label, window=win, suggest=sug))
+    rows.sort(key=lambda r: (-r["notified"], -r["suppressed"], -r["ok"], r["label"]))
+    # 同時多発: 途絶の始まりが 60 秒以内にそろった 3 対象以上のまとまり
+    cand = sorted((e for e in gaps if e.get("outcome") != "unreach"), key=lambda e: e.get("since", e["ts"]))
+    clusters, cur = [], []
+    for e in cand:
+        st = e.get("since", e["ts"])
+        if cur and st - cur[0].get("since", cur[0]["ts"]) > 60:
+            clusters.append(cur)
+            cur = []
+        cur.append(e)
+    if cur:
+        clusters.append(cur)
+    clusters = [c for c in clusters if len({e["label"] for e in c}) >= 3]
+    return rows, hours, daily, clusters
+
+
+def run_report(cfg, a):
+    since_ts = now() - a.days * 86400
+    if a.journal:
+        events = load_events_journal(a.days)
+        source = "journal (suppressed / notified only)"
+    else:
+        events = load_events_file(cfg.event_log, since_ts)
+        source = cfg.event_log
+    if events is None:
+        return 1
+    if a.target:
+        events = [e for e in events if a.target in e.get("label", "") or a.target in e.get("target", "")]
+    rows, hours, daily, clusters = analyze(events, cfg)
+    n_down = sum(1 for e in events if e.get("event") == "DOWN")
+
+    w = max([text_width(r["label"]) for r in rows] + [6])
+    print("nodewatch report: last %d days (%s - %s)  source: %s" % (
+        a.days, fmt_ts(since_ts), fmt_ts(now()), source))
+    print("gaps = silences longer than %d%% of the target's timeout; DOWN notifications: %d"
+          % (cfg.gap_log_ratio * 100, n_down))
+    print()
+    print("* Per target (sorted by notified / suppressed)")
+    print("  %s %4s %5s %5s %5s %8s %9s %8s %8s" % (
+        pad("TARGET", w), "OK", "SUPPR", "NOTIF", "UNRCH", "MAXGAP", "MAXNOTIF", "TIMEOUT", "SUGGEST"))
+    for r in rows:
+        print("  %s %4s %5s %5s %5s %8s %9s %8s %8s" % (
+            pad(r["label"], w), r["ok"] or "-", r["suppressed"] or "-", r["notified"] or "-",
+            r["unreach"] or "-", ("%ds" % r["max_ok"]) if r["max_ok"] else "-",
+            ("%ds" % r["max_notified"]) if r["max_notified"] else "-",
+            ("%ds" % r["window"]) if r["window"] else "?",
+            ("%ds" % r["suggest"]) if r["suggest"] else "-"))
+    print("  MAXGAP = longest gap that did not end in a notification; SUGGEST = 1.5x MAXGAP when it")
+    print("  exceeds the current timeout. NOTIF can still be false alarms (e.g. data sent only on change).")
+    print()
+    print("* By hour of day (start of the gap, all targets)   # = ok, s = suppressed, N = notified")
+    peak = max([sum(h) for h in hours] + [1])
+    for hr, (o, su, no) in enumerate(hours):
+        scale = 50.0 / peak
+        bar = "#" * int(round(o * scale)) + "s" * int(round(su * scale)) + "N" * int(round(no * scale))
+        print("  %02d:00 %5d  %s" % (hr, o + su + no, bar))
+    print()
+    print("* By day   OK / SUPPR / NOTIF")
+    for d in sorted(daily):
+        print("  %s  %5d %5d %5d" % (d, *daily[d]))
+    print()
+    print("* Simultaneous gaps (3+ targets within 60 s) -- suspect network / switch / receiver")
+    if not clusters:
+        print("  none")
+    for c in clusters:
+        labels = sorted({e["label"] for e in c})
+        st = min(e.get("since", e["ts"]) for e in c)
+        print("  %s  %d targets, longest %s: %s" % (
+            fmt_ts(st), len(labels), fmt_dur(max(e.get("gap", 0) for e in c)),
+            ", ".join(labels[:6]) + (" ..." if len(labels) > 6 else "")))
+
+    if a.csv:
+        with open(a.csv, "w", encoding="utf-8-sig") as f:  # BOM 付き: Excel で文字化けしない
+            f.write("time,event,outcome,label,kind,gap_start,gap_sec,fault\n")
+            for e in sorted(events, key=lambda e: e["ts"]):
+                f.write('%s,%s,%s,"%s",%s,%s,%s,%s\n' % (
+                    e.get("time") or fmt_ts(e["ts"]), e.get("event"), e.get("outcome", ""),
+                    e.get("label", "").replace('"', '""'), e.get("kind", ""),
+                    fmt_ts(e["since"]) if e.get("since") else "", e.get("gap", ""), e.get("fault", "")))
+        print("\nCSV written: %s" % a.csv)
+    if a.html:
+        write_html_report(a.html, rows, hours, daily, clusters, a, since_ts, source, n_down, cfg)
+        print("HTML written: %s" % a.html)
+    return 0
+
+
+def write_html_report(path, rows, hours, daily, clusters, a, since_ts, source, n_down, cfg):
+    esc = html.escape
+    peak = max([max(r["hours"]) for r in rows] + [1])
+
+    def cell(n):
+        if not n:
+            return '<td class="z"></td>'
+        alpha = 0.15 + 0.85 * n / peak
+        return '<td style="background:rgba(214,69,65,%.2f)" title="%d">%d</td>' % (alpha, n, n)
+
+    hdr = "".join("<th>%02d</th>" % h for h in range(24))
+    heat = "".join("<tr><th class=l>%s</th>%s<td class=n>%d</td><td class=n>%d</td></tr>" % (
+        esc(r["label"]), "".join(cell(n) for n in r["hours"]), r["suppressed"], r["notified"])
+        for r in rows)
+    tot = [sum(h) for h in hours]
+    heat += "<tr class=t><th class=l>合計</th>%s<td></td><td></td></tr>" % "".join(
+        "<td>%s</td>" % (n or "") for n in tot)
+    summary = "".join(
+        "<tr><td class=l>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
+        "<td>%s</td><td>%s</td><td><b>%s</b></td></tr>" % (
+            esc(r["label"]), r["kind"], r["ok"] or "", r["suppressed"] or "", r["notified"] or "",
+            r["unreach"] or "", ("%ds" % r["max_ok"]) if r["max_ok"] else "",
+            ("%ds" % r["max_notified"]) if r["max_notified"] else "",
+            ("%ds" % r["window"]) if r["window"] else "?", ("%ds" % r["suggest"]) if r["suggest"] else "")
+        for r in rows)
+    days = "".join("<tr><td>%s</td><td>%d</td><td>%d</td><td>%d</td></tr>" % (d, *daily[d])
+                   for d in sorted(daily))
+    cl = "".join("<tr><td>%s</td><td>%d</td><td>%s</td><td class=l>%s</td></tr>" % (
+        fmt_ts(min(e.get("since", e["ts"]) for e in c)), len({e["label"] for e in c}),
+        fmt_dur(max(e.get("gap", 0) for e in c)), esc(", ".join(sorted({e["label"] for e in c}))))
+        for c in clusters) or "<tr><td colspan=4>なし</td></tr>"
+    doc = """<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<title>nodewatch レポート</title><style>
+body{font-family:system-ui,"Hiragino Sans","Noto Sans JP",sans-serif;margin:24px;color:#222}
+h1{font-size:20px}h2{font-size:16px;margin-top:28px}p.m{color:#666;font-size:13px}
+table{border-collapse:collapse;font-size:12px}td,th{border:1px solid #ddd;padding:3px 6px;text-align:right}
+th{background:#f4f4f4;white-space:nowrap}.l{text-align:left;white-space:nowrap}td.z{background:#fafafa}
+table.h td{width:22px;text-align:center}tr.t td,tr.t th{font-weight:bold;background:#f4f4f4}
+td.n{background:#fff;color:#555}
+</style></head><body>
+<h1>nodewatch 途絶・障害レポート</h1>
+<p class=m>期間: %s 〜 %s (%d 日) / データ: %s / 通知した停止 (DOWN): %d 件 /
+途絶 = 判定時間の %d%% を超えた空白</p>
+<h2>時間帯別の途絶 (対象 × 時刻、途絶が始まった時刻で集計)</h2>
+<table class=h><tr><th class=l>対象</th>%s<th>見送り</th><th>通知</th></tr>%s</table>
+<h2>対象別の集計</h2>
+<p class=m>最大空白 = 通知に至らなかった途絶の最長。推奨 = 最大空白の 1.5 倍 (今の値を超える場合のみ)。
+通知の中にも誤報 (値が変わった時だけ送るデータ等) が含まれることがあります。</p>
+<table><tr><th class=l>対象</th><th>種類</th><th>問題なし</th><th>見送り</th><th>通知</th>
+<th>到達不能</th><th>最大空白</th><th>最長(通知)</th><th>今の timeout</th><th>推奨</th></tr>%s</table>
+<h2>同時多発 (60 秒以内に 3 対象以上) — ネットワーク・スイッチ・受信側を疑う</h2>
+<table><tr><th>開始</th><th>対象数</th><th>最長</th><th class=l>対象</th></tr>%s</table>
+<h2>日別</h2>
+<table><tr><th>日付</th><th>問題なし</th><th>見送り</th><th>通知</th></tr>%s</table>
+<p class=m>nodewatch %s on %s / 作成 %s</p>
+</body></html>""" % (fmt_ts(since_ts), fmt_ts(now()), a.days, esc(source), n_down,
+                     cfg.gap_log_ratio * 100, hdr, heat, summary, cl, days,
+                     VERSION, esc(socket.getfqdn()), fmt_ts(now()))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(doc)
+
+
 def print_status(path):
     try:
         with open(path, encoding="utf-8") as f:
@@ -1218,6 +1512,14 @@ def main():
     ap.add_argument("--watch-file", metavar="PATH",
                     help="diagnose: observe how a file is updated (mtime/ctime/inode/size and gaps)")
     ap.add_argument("--seconds", type=int, default=60, help="duration for --watch-file (default 60)")
+    ap.add_argument("--report", action="store_true",
+                    help="analyze gaps and notifications (per target, by hour, simultaneous)")
+    ap.add_argument("--days", type=int, default=7, help="period for --report (default 7)")
+    ap.add_argument("--target", help="--report: only targets whose name contains this text")
+    ap.add_argument("--journal", action="store_true",
+                    help="--report: read the systemd journal instead of the event log (past data, root)")
+    ap.add_argument("--csv", metavar="FILE", help="--report: also write all events as CSV (Excel)")
+    ap.add_argument("--html", metavar="FILE", help="--report: also write an HTML report with a heat map")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--version", action="version", version=VERSION)
     a = ap.parse_args()
@@ -1238,6 +1540,9 @@ def main():
 
     if a.status:
         return print_status(cfg.status_file)
+
+    if a.report:
+        return run_report(cfg, a)
 
     if a.check_config:
         all_t = cfg.ping_targets + cfg.beacon_targets + cfg.file_targets

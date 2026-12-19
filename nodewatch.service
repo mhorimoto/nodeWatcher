@@ -11,6 +11,8 @@ ExecStart=/usr/bin/python3 /opt/nodewatch/nodewatch.py -c /usr/local/etc/nodewat
 Restart=always
 RestartSec=5
 RuntimeDirectory=nodewatch
+# イベントログ (/var/lib/nodewatch/events.jsonl) の置き場所
+StateDirectory=nodewatch
 # fping/ping が ICMP を送るための権限だけを与える
 AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_RAW
