@@ -47,7 +47,7 @@ from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 DEFAULT_CONF = "/usr/local/etc/nodewatch/nodewatch.conf"
 log = logging.getLogger("nodewatch")
 
@@ -1165,6 +1165,16 @@ def load_events_file(path, since_ts):
 J_SUPP = re.compile(r"SUPPRESSED (.+?) \((ping|file|beacon)\): .*?silent for ([^;]+?) since ")
 J_RECV = re.compile(r"RECOVERED (.+?) \((ping|file|beacon)\) downtime (.+?)\s*$")
 J_DOWN = re.compile(r"DOWN confirmed (.+?) \((ping|file|beacon)\)")
+# 停止を判定した行。"(will notify if ...)" が無ければ即時通知 (v1.4.0 より前、または notify_delay = 0)
+J_DOWN_DETECT = re.compile(r"(?:housekeeping|ping): DOWN (?!confirmed )(.+?) \((ping|file|beacon)\): (.*)$")
+J_LAST = re.compile(r"\(last (?:update|received) (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
+
+
+def parse_ts(text):
+    try:
+        return time.mktime(time.strptime(text, "%Y-%m-%d %H:%M:%S"))
+    except ValueError:
+        return None
 
 
 def load_events_journal(days):
@@ -1181,26 +1191,50 @@ def load_events_journal(days):
     if p.returncode != 0 and not p.stdout:
         print("journalctl failed: %s (run as root?)" % p.stderr.strip())
         return None
+    return parse_journal_lines(p.stdout.splitlines())
+
+
+def parse_journal_lines(lines):
+    """journalctl -o short-unix の行からイベントを作る。
+    復旧の行は、直前の停止判定の行にある「最終更新 / 最終受信」時刻から実際の空白を求める
+    (v1.4.0 より前の downtime は判定時刻から数えていて短いため)"""
     out = []
-    for line in p.stdout.splitlines():
+    down_start = {}  # label -> 途絶の始まり (停止判定の行の last update / last received)
+    for line in lines:
         head, _, msg = line.partition(" ")
         try:
             ts = float(head)
         except ValueError:
             continue
-        for rx, ev, outcome in ((J_SUPP, "GAP", "suppressed"), (J_RECV, "GAP", "notified"),
-                                (J_DOWN, "DOWN", None)):
-            m = rx.search(msg)
-            if not m:
-                continue
-            rec = {"ts": ts, "time": fmt_ts(ts), "event": ev, "label": m.group(1), "kind": m.group(2)}
-            if ev == "GAP":
-                gap = parse_dur(m.group(3))
-                rec.update(gap=gap, since=ts - gap, outcome=outcome)
-            else:
-                rec["since"] = ts
-            out.append(rec)
-            break
+        m = J_DOWN_DETECT.search(msg)
+        if m:
+            label, kind, detail = m.group(1), m.group(2), m.group(3)
+            lm = J_LAST.search(detail)
+            down_start[label] = parse_ts(lm.group(1)) if lm else None
+            if "will notify if not recovered within" not in detail:  # 即時通知
+                out.append({"ts": ts, "time": fmt_ts(ts), "event": "DOWN", "label": label,
+                            "kind": kind, "since": down_start[label] or ts})
+            continue
+        m = J_SUPP.search(msg)
+        if m:
+            gap = parse_dur(m.group(3))
+            out.append({"ts": ts, "time": fmt_ts(ts), "event": "GAP", "label": m.group(1),
+                        "kind": m.group(2), "gap": gap, "since": ts - gap, "outcome": "suppressed"})
+            down_start.pop(m.group(1), None)
+            continue
+        m = J_RECV.search(msg)
+        if m:
+            label = m.group(1)
+            st = down_start.pop(label, None)
+            gap = (ts - st) if st else parse_dur(m.group(3))
+            out.append({"ts": ts, "time": fmt_ts(ts), "event": "GAP", "label": label,
+                        "kind": m.group(2), "gap": round(gap, 1), "since": ts - gap,
+                        "outcome": "notified"})
+            continue
+        m = J_DOWN.search(msg)
+        if m:
+            out.append({"ts": ts, "time": fmt_ts(ts), "event": "DOWN", "label": m.group(1),
+                        "kind": m.group(2), "since": down_start.get(m.group(1)) or ts})
     return out
 
 
